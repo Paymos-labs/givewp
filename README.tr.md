@@ -18,7 +18,7 @@ Paymos Stablecoin Donations, hem Visual hem klasik GiveWP formlarında tek sefer
 
 ## Gereksinimler
 
-- WordPress `6.9` veya üzeri (`7.1` sürümüne kadar test edilmiştir)
+- WordPress `6.9` veya üzeri (`7.2` sürümüne kadar test edilmiştir)
 - GiveWP `4.19.1.1` veya üzeri
 - PHP `7.4` veya üzeri
 - HTTPS kullanan bir WordPress sitesi

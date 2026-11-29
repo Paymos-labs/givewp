@@ -22,13 +22,18 @@ defined('ABSPATH') || exit;
 
 final class Settlement
 {
-    private const PENDING = [DonationStatus::PENDING, DonationStatus::PROCESSING];
     private const PAID = ['paid', 'paid_over'];
     private const REFUND_ACTIVE = ['created', 'signed', 'pending_review', 'cancelling'];
     private const REFUND_FINAL = ['completed', 'failed', 'cancelled'];
 
     private static $nativeWrites = [];
     private static $trustedWrites = [];
+
+    /** @return string[] */
+    private static function pendingStatuses(): array
+    {
+        return [DonationStatus::PENDING, DonationStatus::PROCESSING];
+    }
 
     /** Read only the original generation. A webhook is evidence alongside the current API result. */
     public static function verifyAndApply(array $attempt, WordPressOrderLock $lock, ?WebhookEvent $event = null): string
@@ -45,7 +50,7 @@ final class Settlement
 
         $marker = EventStore::projection($attempt['id'], 'paid');
         $donation = self::boundDonation($attempt);
-        if ($donation === null || ($marker === null && !in_array($donation->status->getValue(), self::PENDING, true))) {
+        if ($donation === null || ($marker === null && !in_array($donation->status->getValue(), self::pendingStatuses(), true))) {
             return self::review($attempt, 'native_state_changed', $lock, false);
         }
         if ($attempt['status'] === 'verified_paid' && $marker !== null && $marker['stage'] !== 'awaiting_native') {
@@ -122,7 +127,7 @@ final class Settlement
         }
 
         $targetStatus = $target === 'paid' ? DonationStatus::COMPLETE : DonationStatus::REFUNDED;
-        $before = $target === 'paid' ? self::PENDING : [DonationStatus::COMPLETE];
+        $before = $target === 'paid' ? self::pendingStatuses() : [DonationStatus::COMPLETE];
         $beforeAttempt = $target === 'paid' ? 'open' : 'verified_paid';
         $afterAttempt = $target === 'paid' ? 'verified_paid' : 'refunded';
         $marker = EventStore::projection($attempt['id'], $target);

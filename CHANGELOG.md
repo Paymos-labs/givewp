@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-29
+
+- feat(wordpress): prepare WooCommerce, EDD, and GiveWP plugins for WordPress 7.2 and PHP 8.6
+
 ## [1.2.0] - 2026-11-28
 
 - fix(givewp): no refunds for tolerance-paid donations, green preflight

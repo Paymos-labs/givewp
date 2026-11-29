@@ -15,7 +15,6 @@ if ($argc !== 4 || !in_array($argv[3], ['other-first', 'givewp-first'], true)) {
 }
 
 define('ABSPATH', __DIR__);
-givewpTestNativeSource($argv[1]);
 
 $otherSdkRoot = realpath($argv[2]);
 givewpTestCheck($otherSdkRoot !== false, 'Expected a readable unscoped SDK fixture.');
@@ -34,6 +33,12 @@ if ($argv[3] === 'other-first') {
 }
 
 require dirname(__DIR__) . '/paymos-givewp.php';
+
+// WordPress triggers shutdown even when GiveWP is inactive or upgrading;
+// Settlement::releaseNativeWrites() must not eagerly resolve GiveWP classes.
+do_action('shutdown');
+
+givewpTestNativeSource($argv[1]);
 
 $list = ['paymos' => ['checkout_label' => 'Paymos'], 'other' => ['checkout_label' => 'Other']];
 $unavailable = new PaymentGatewayRegister();

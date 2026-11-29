@@ -18,7 +18,7 @@ Paymos Stablecoin Donations 将 Paymos 托管收银台直接接入 GiveWP，支�
 
 ## 环境要求
 
-- WordPress `6.9` 及以上版本（已测试兼容至 `7.1`）
+- WordPress `6.9` 及以上版本（已测试兼容至 `7.2`）
 - GiveWP `4.19.1.1` 及以上版本
 - PHP `7.4` 及以上版本
 - 启用 HTTPS 的 WordPress 站点

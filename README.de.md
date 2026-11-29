@@ -18,7 +18,7 @@ Paymos Stablecoin Donations bindet den gehosteten Paymos-Checkout direkt in Give
 
 ## Voraussetzungen
 
-- WordPress `6.9` oder neuer (getestet bis `7.1`)
+- WordPress `6.9` oder neuer (getestet bis `7.2`)
 - GiveWP `4.19.1.1` oder neuer
 - PHP `7.4` oder neuer
 - Eine HTTPS-WordPress-Website

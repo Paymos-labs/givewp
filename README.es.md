@@ -18,7 +18,7 @@ Paymos Stablecoin Donations integra el checkout alojado de Paymos directamente e
 
 ## Requisitos
 
-- WordPress `6.9` o superior (probado hasta `7.1`)
+- WordPress `6.9` o superior (probado hasta `7.2`)
 - GiveWP `4.19.1.1` o superior
 - PHP `7.4` o superior
 - Un sitio WordPress con HTTPS
