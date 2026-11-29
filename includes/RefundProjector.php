@@ -12,6 +12,7 @@ use PaymosGivewpVendor\Paymos\Exception\ApiException;
 use PaymosGivewpVendor\Paymos\Http\WordPressTransport;
 use PaymosGivewpVendor\Paymos\Plugin\AmountGuard;
 use PaymosGivewpVendor\Paymos\Plugin\CredentialSet;
+use PaymosGivewpVendor\Paymos\Plugin\RefundRecipientIdentity;
 use PaymosGivewpVendor\Paymos\Plugin\VerifiedRefund;
 use PaymosGivewpVendor\Paymos\Plugin\WordPressOrderLock;
 
@@ -33,7 +34,7 @@ final class RefundProjector
         $donation = Donation::find($attempt['donation_id']);
         if (
             $paid === null || !in_array($paid['stage'], ['native_committed', 'note_pending', 'done'], true)
-            || !$donation instanceof Donation || !Checkout::matchesDonation($attempt, $donation)
+            || !$donation instanceof Donation || !Checkout::matchesDonation($attempt, $donation, false)
             || $donation->gatewayTransactionId !== $attempt['invoice_id']
         ) {
             return false;
@@ -183,6 +184,10 @@ final class RefundProjector
                     }
                 }
                 if ($snapshot === null) {
+                    if ($intent['withdrawal_id'] === null && in_array($intent['state'], ['unknown', 'review'], true)) {
+                        return self::recordUnknown($intent, 'refund_not_found_yet', $lock);
+                    }
+
                     return self::record($intent, 'unknown', 'refund_not_found_yet', time() + 120, $lock);
                 }
                 $pinned = self::pinRefund($intent, $snapshot, $lock);
@@ -192,6 +197,11 @@ final class RefundProjector
                 $intent = $pinned;
             }
         } catch (\Throwable $error) {
+            if ($intent['withdrawal_id'] === null
+                && ($intent['state'] === 'unknown' || $intent['review_reason'] === 'refund_unknown_timeout')) {
+                return self::recordUnknown($intent, 'refund_snapshot_unavailable', $lock);
+            }
+
             return self::record($intent, $intent['state'], 'refund_snapshot_unavailable', time() + 120, $lock);
         }
 
@@ -291,6 +301,18 @@ final class RefundProjector
         Settlement::repairNote($attempt, $marker['projection_id'], $lock);
 
         return 'overpayment';
+    }
+
+    private static function recordUnknown(array $intent, string $reason, WordPressOrderLock $lock): array
+    {
+        $now = time();
+        $createdAt = isset($intent['created_at']) ? (int) $intent['created_at'] : ($intent['submitted_at'] ?? $now);
+        $delay = Reconciler::unknownBackoff($now - $createdAt);
+        if ($delay === null) {
+            return self::record($intent, 'review', 'refund_unknown_timeout', null, $lock);
+        }
+
+        return self::record($intent, 'unknown', $reason, $now + $delay, $lock);
     }
 
     private static function record(array $intent, string $state, ?string $reason, ?int $after, WordPressOrderLock $lock): array
@@ -405,10 +427,12 @@ final class RefundProjector
         }
 
         try {
-            return VerifiedRefund::fromApi($wire, $invoice, new \DateTimeImmutable());
+            $verified = VerifiedRefund::fromApi($wire, $invoice, new \DateTimeImmutable());
         } catch (\UnexpectedValueException $error) {
             return null;
         }
+
+        return RefundRecipientIdentity::canonicalKey($verified) === null ? null : $verified;
     }
 
     private static function availableAmount(array $payment, array $history, array $intent): array
@@ -450,7 +474,12 @@ final class RefundProjector
 
     private static function recipientHash(VerifiedRefund $refund): string
     {
-        return hash_hmac('sha256', 'paymos-givewp-refund|' . $refund->environment() . '|' . $refund->network() . '|' . $refund->recipient(), wp_salt('auth'));
+        $canonicalKey = RefundRecipientIdentity::canonicalKey($refund);
+        if ($canonicalKey === null) {
+            throw new \UnexpectedValueException('Invalid Paymos refund recipient identity.');
+        }
+
+        return hash_hmac('sha256', 'paymos-givewp-refund|' . $canonicalKey, wp_salt('auth'));
     }
 
     private static function decimal($value): ?string

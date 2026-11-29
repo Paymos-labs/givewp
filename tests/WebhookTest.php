@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Give\Donations\Models\Donation;
 use Give\Donations\Models\DonationNote;
+use Give\Donations\ValueObjects\DonationMetaKeys;
 use Give\Donations\ValueObjects\DonationStatus;
 use Give\Donations\ValueObjects\DonationType;
 use Give\Framework\Support\ValueObjects\Money;
@@ -228,10 +229,37 @@ final class GivewpWebhook
             $incoming->$field = ['status' => DonationStatus::COMPLETE(), 'donorId' => 88, 'gatewayTransactionId' => 'inv_foreign'][$field];
             self::denied(static function () use ($incoming): void { $incoming->save(); });
         }
+        // Fix 9: GiveWP 4.20.0 campaign move is allowed while financial fields remain locked.
+        $moved = Donation::find(51);
+        $moved->campaignId = 999;
+        $moved->save();
+        self::check(Donation::find(51)->campaignId === 999, 'Campaign move on a bound donation was blocked.');
+        self::check(Settlement::guardFinancialMeta(null, 51, DonationMetaKeys::CAMPAIGN_ID) === null,
+            'Campaign ID metadata remained locked.');
+
         self::check(Settlement::guardLegacyStatus(true, 51) === false && Settlement::guardLegacyStatus(true, 52) === true, 'Legacy status or unrelated gateway handling was altered.');
         self::check(Settlement::guardFinancialMeta(null, 51, '_give_payment_donor_id') === false
             && Settlement::guardFinancialMeta(null, 52, '_give_payment_donor_id') === null, 'Protected metadata or unrelated metadata handling was altered.');
         self::denied(static function (): void { Settlement::guardNativeDestructive(Donation::find(51)); });
+
+        // Fix 12: malformed legacy edit/delete payloads must not trigger PHP 8 TypeError or wp_die.
+        Settlement::guardLegacyEdit(null);
+        Settlement::guardLegacyEdit('invalid');
+        Settlement::guardLegacyEdit(['give_payment_id' => ['51']]);
+        Settlement::guardLegacyDelete(null);
+        Settlement::guardLegacyDelete('invalid');
+        Settlement::guardLegacyDelete(['purchase_id' => 51, '_wpnonce' => ['forged']]);
+        Settlement::guardLegacyDelete(['purchase_id' => ['51'], '_wpnonce' => 'valid']);
+
+        // Fix 5: post-uninstall retained rows (handle_hash = null) must not lock historical donations or block reset().
+        $GLOBALS['wpdb']->attempts[1]['handle_hash'] = null;
+        $GLOBALS['wpdb']->attempts[1]['form_id'] = 0;
+        self::check(AttemptStore::byDonation(51) === null, 'Sanitized post-uninstall retained row still locked historical donation.');
+        self::check(AttemptStore::hasUnresolvedBindings(7) === false, 'Sanitized post-uninstall retained row still blocked ConnectionStore::reset().');
+        $GLOBALS['wpdb']->attempts[1]['handle_hash'] = hash('sha256', 'fixture-handoff');
+        $GLOBALS['wpdb']->attempts[1]['form_id'] = 22;
+        self::check(AttemptStore::byDonation(51) !== null && AttemptStore::hasUnresolvedBindings(7) === true,
+            'Active bound attempt stopped locking donation or blocking reset().');
 
         $lock = AttemptStore::lock(51);
         self::check($lock->acquire(), 'The competing projector did not get its lock.');
@@ -314,6 +342,116 @@ final class GivewpWebhook
         echo "PASS BUG-1269 refund external_order_id 200 UTF-16 code unit boundaries in Settlement\n";
     }
 
+    public static function testSharedProjectExternalIdsAndNoExistenceOracle(): void
+    {
+        GivewpSettlementFixture::reset();
+
+        // Unknown invoice with forged or expired signature MUST return 401 (no existence oracle).
+        $foreign = GivewpSettlementFixture::event();
+        $foreign['event_id'] = 'evt_foreign_oracle';
+        $foreign['data']['invoice_id'] = 'inv_unknown_other';
+        $foreign['data']['order']['external_id'] = 'wc_order_#42 / Привет';
+        $forged = GivewpSettlementFixture::deliver($foreign, 'whsec_wrong');
+        self::check($forged->get_status() === 401 && $forged->data['result'] === 'invalid_signature',
+            'Unknown invoice with wrong signature leaked existence instead of returning 401.');
+        $stale = GivewpSettlementFixture::deliver($foreign, 'whsec_original', time() - 301);
+        self::check($stale->get_status() === 401 && $stale->data['result'] === 'invalid_signature',
+            'Unknown invoice with expired signature did not return 401.');
+
+        // Non-invoice event without invoice_id MUST also verify signature before ignoring.
+        $nonInvoice = [
+            'event_id' => 'evt_withdrawal_1',
+            'event_type' => 'withdrawal.completed',
+            'version' => 1,
+            'occurred_at' => time(),
+            'data' => ['withdrawal_id' => 'wdr_other', 'project_id' => 'prj_fixture', 'is_test' => true],
+        ];
+        self::check(GivewpSettlementFixture::deliver($nonInvoice, 'whsec_wrong')->get_status() === 401,
+            'Unsigned non-invoice webhook was accepted without signature verification.');
+        $signedNonInvoice = GivewpSettlementFixture::deliver($nonInvoice, 'whsec_original');
+        self::check($signedNonInvoice->get_status() === 200 && $signedNonInvoice->data['result'] === 'ignored',
+            'Validly signed non-invoice webhook was not ignored cleanly.');
+
+        // Validly signed unknown invoices with non-GiveWP external_ids (shared Paymos project) -> 200 ignored (no 400 retry storm).
+        foreach ([
+            'spaces_hash_slash' => 'WC Order #42 / UTF-8 Донат',
+            'cyrillic_200' => str_repeat("\xD1\x8F", 200),
+            'astral_100' => str_repeat("\xF0\x9F\x98\x80", 100),
+        ] as $label => $externalId) {
+            $event = $foreign;
+            $event['data']['order']['external_id'] = $externalId;
+            $response = GivewpSettlementFixture::deliver($event, 'whsec_original');
+            self::check($response->get_status() === 200 && $response->data['result'] === 'ignored',
+                'Signed shared-project webhook with valid Paymos external_id failed: ' . $label);
+        }
+
+        // Reconnect to Live so Sandbox secret becomes retained; unknown sandbox webhook signed by retained secret -> 200 ignored.
+        $lock = ConnectionStore::lock(7);
+        self::check($lock->acquire(), 'Fixture connection mutex unavailable.');
+        try {
+            ConnectionStore::connect(7, 'https://example.invalid/shop', 'live', ['live' => [
+                'api_key' => 'pk_live_fixture', 'api_secret' => 'sk_live_fixture', 'project_id' => 'prj_fixture',
+                'webhook_secret' => 'whsec_live_active',
+            ]], $lock);
+        } finally {
+            $lock->release();
+        }
+        $retainedReply = GivewpSettlementFixture::deliver($foreign, 'whsec_original');
+        self::check($retainedReply->get_status() === 200 && $retainedReply->data['result'] === 'ignored',
+            'Signed unknown webhook for a retained generation secret was not accepted as ignored.');
+        $liveForeign = $foreign;
+        $liveForeign['data']['is_test'] = false;
+        self::check(GivewpSettlementFixture::deliver($liveForeign, 'whsec_live_active')->get_status() === 200,
+            'Signed unknown webhook for active live generation was not accepted as ignored.');
+        self::check(GivewpSettlementFixture::deliver($liveForeign, 'whsec_original')->get_status() === 401,
+            'Sandbox webhook secret authenticated a live event.');
+
+        // Invalid external_id values MUST still return 400 invalid_event.
+        foreach ([
+            'empty' => '',
+            'whitespace' => '   ',
+            'newline' => "order\n1",
+            'nul' => "order\x001",
+            'del' => "order\x7f1",
+            'ascii_201' => str_repeat('a', 201),
+            'cyrillic_201' => str_repeat("\xD1\x8F", 201),
+            'astral_101' => str_repeat("\xF0\x9F\x98\x80", 101),
+        ] as $label => $badExternal) {
+            $event = $foreign;
+            $event['data']['order']['external_id'] = $badExternal;
+            $response = GivewpSettlementFixture::deliver($event, 'whsec_original');
+            self::check($response->get_status() === 400 && $response->data['result'] === 'invalid_event',
+                'Invalid external_id was not rejected with 400: ' . $label);
+        }
+
+        // Disconnected site with NO stored secrets returns 401 for unknown invoice.
+        unset(GivewpSettlementFixture::$options[ConnectionStore::OPTION]);
+        self::check(GivewpSettlementFixture::deliver($foreign, 'whsec_original')->get_status() === 401,
+            'Site with no stored secrets returned non-401 for unknown invoice.');
+
+        echo "PASS Fix 6 shared-project external_id support and authenticated unknown webhook handling (no oracle)\n";
+    }
+
+    public static function testDeletedV3FormSettlementAndGuards(): void
+    {
+        GivewpSettlementFixture::reset(33);
+        GivewpSettlementFixture::$deletedForms = [33];
+        $event = GivewpSettlementFixture::event();
+        $response = GivewpSettlementFixture::deliver($event);
+        self::check($response->get_status() === 200 && AttemptStore::byId(1)['status'] === 'verified_paid'
+            && Donation::find(51)->status->isComplete(),
+            'Settling a V3 donation after deleting its form failed.');
+        $edit = Donation::find(51);
+        $edit->comment = 'Updated after V3 form deleted';
+        $edit->save();
+        self::check(Donation::find(51)->comment === 'Updated after V3 form deleted',
+            'Harmless nonfinancial edit failed after V3 form was deleted.');
+        $badEdit = Donation::find(51);
+        $badEdit->donorId = 999;
+        self::denied(static function () use ($badEdit): void { $badEdit->save(); });
+        echo "PASS Fix 7 deleted V3 form still allows historical settlement and harmless edits while locking financials\n";
+    }
+
     private static function denied(callable $operation): void
     {
         try {
@@ -348,6 +486,9 @@ final class GivewpSettlementFixture
     public static $writes = 0;
     public static $effects = 0;
     public static $fault = '';
+    public static $deletedForms = [];
+    public static $listItems = null;
+    public static $listFail = false;
     private const SOURCE = 'https://example.invalid/shop';
 
     public static function reset(int $form = 22, bool $ambiguous = false): array
@@ -357,6 +498,9 @@ final class GivewpSettlementFixture
         self::$native = self::$notes = self::$requests = [];
         self::$writes = self::$effects = 0;
         self::$fault = '';
+        self::$deletedForms = [];
+        self::$listItems = null;
+        self::$listFail = false;
         self::$refundPage = ['items' => [], 'next_cursor' => null];
         $lock = ConnectionStore::lock(7);
         GivewpWebhook::check($lock->acquire(), 'The fixture connection mutex is unavailable.');
@@ -477,7 +621,21 @@ final class GivewpSettlementDb
 
             return $owned ? '1' : '0';
         }
-        GivewpWebhook::check(strpos($sql, 'BINARY RIGHT(comment_content') !== false, 'Unexpected scalar query: ' . $sql);
+        if (strpos($sql, 'WHERE handle_hash IS NOT NULL AND (status =') !== false) {
+            foreach ($this->attempts as $row) {
+                if ($row['handle_hash'] === null) {
+                    continue;
+                }
+                if ($row['status'] === 'prepared'
+                    || !in_array($row['status'], ['prepared', 'verified_paid', 'cancelled', 'expired', 'refunded'], true)
+                    || in_array($row['review_reason'] ?? '', [AttemptStore::REVIEW_LATE_PAYMENT, AttemptStore::REVIEW_TERMINAL_FUNDED], true)) {
+                    return (string) $row['id'];
+                }
+            }
+
+            return null;
+        }
+        GivewpWebhook::check(strpos($sql, 'CAST(RIGHT(comment_content, %d) AS BINARY) = CAST(%s AS BINARY)') !== false, 'Unexpected scalar query: ' . $sql);
         foreach (GivewpSettlementFixture::$notes as $note) {
             if ($note->donationId === $args[1] && substr($note->content, -$args[3]) === $args[4]) {
                 return (string) $note->id;
@@ -499,6 +657,15 @@ final class GivewpSettlementDb
         if (strpos($sql, 'WHERE attempt_id = %d AND target') !== false) {
             foreach ($this->projections as $row) {
                 if ($row['attempt_id'] === $args[1] && $row['target'] === $args[2]) {
+                    return $row;
+                }
+            }
+
+            return null;
+        }
+        if ($sql === 'SELECT * FROM %i WHERE donation_id = %d AND handle_hash IS NOT NULL' && $args[0] === AttemptStore::table()) {
+            foreach ($this->attempts as $row) {
+                if ((int) $row['donation_id'] === (int) $args[1] && $row['handle_hash'] !== null) {
                     return $row;
                 }
             }
@@ -611,7 +778,11 @@ function wp_safe_remote_request(string $url, array $arguments)
     if ($path === '/v1/invoices') {
         parse_str((string) $query, $params);
         GivewpWebhook::check($params === ['external_order_id' => 'givewp_fixture', 'limit' => '2', 'project_id' => 'prj_fixture'], 'Reconciliation did not read the exact old invoice tuple.');
-        $data = ['items' => [['invoice_id' => 'inv_fixture']], 'next_cursor' => null];
+        if (GivewpSettlementFixture::$listFail) {
+            return new WP_Error();
+        }
+        $items = GivewpSettlementFixture::$listItems ?? [['invoice_id' => 'inv_fixture']];
+        $data = ['items' => $items, 'next_cursor' => null];
     } elseif ($path === '/v1/invoices/inv_fixture') {
         $data = GivewpSettlementFixture::$invoice;
     } else {
@@ -648,6 +819,10 @@ function do_action(string $tag, ...$arguments): void
 function get_option(string $key, $default = false) { return GivewpSettlementFixture::$options[$key] ?? $default; }
 function update_option(string $key, $value, bool $autoload): bool { GivewpSettlementFixture::$options[$key] = $value; return true; }
 function get_current_blog_id(): int { return 7; }
+function get_post(int $id) { return in_array($id, GivewpSettlementFixture::$deletedForms, true) ? null : (object) ['ID' => $id]; }
+function absint($maybeint): int { return abs((int) $maybeint); }
+function current_user_can(string $cap, ...$args): bool { return true; }
+function wp_verify_nonce(string $nonce, string $action) { return $nonce === 'valid' ? 1 : false; }
 function give_is_test_mode(): bool { return true; }
 function give_get_currencies_list(): array { return []; }
 function give_get_ip(): string { return '192.0.2.22'; }
@@ -714,7 +889,10 @@ function give(?string $class = null)
                     }
                 };
                 $this->form_meta = new class {
-                    public function get_meta(int $form, string $name, bool $single): bool { return $form === 33; }
+                    public function get_meta(int $form, string $name, bool $single): bool
+                    {
+                        return $form === 33 && !in_array($form, GivewpSettlementFixture::$deletedForms, true);
+                    }
                 };
             }
 
@@ -760,4 +938,6 @@ if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
     GivewpWebhook::testParallelDelivery();
     GivewpWebhook::testNativeGuards();
     GivewpWebhook::testRefundExternalOrderIdUtf16Boundary();
+    GivewpWebhook::testSharedProjectExternalIdsAndNoExistenceOracle();
+    GivewpWebhook::testDeletedV3FormSettlementAndGuards();
 }

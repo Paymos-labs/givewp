@@ -106,6 +106,8 @@ function wp_enqueue_script(string $handle, string $url, array $dependencies, str
 
 function __($value, $domain = ''): string
 {
+    $GLOBALS['givewpTestTranslations'][] = [(string) $value, (string) $domain];
+
     return (string) $value;
 }
 

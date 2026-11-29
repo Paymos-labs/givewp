@@ -232,7 +232,7 @@ final class Settlement
         global $wpdb;
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Search the exact native note marker even after an uncertain native insert.
         $id = $wpdb->get_var($wpdb->prepare(
-            'SELECT comment_ID FROM %i WHERE comment_parent = %d AND comment_type = %s AND BINARY RIGHT(comment_content, %d) = BINARY %s LIMIT 1',
+            'SELECT comment_ID FROM %i WHERE comment_parent = %d AND comment_type = %s AND CAST(RIGHT(comment_content, %d) AS BINARY) = CAST(%s AS BINARY) LIMIT 1',
             $wpdb->prefix . 'give_comments', $donationId, 'donation', strlen($key), $key
         ));
         if ($wpdb->last_error !== '') {
@@ -430,7 +430,7 @@ final class Settlement
     private static function boundDonation(array $attempt): ?Donation
     {
         $donation = Donation::find($attempt['donation_id']);
-        if (!$donation instanceof Donation || !Checkout::matchesDonation($attempt, $donation)) {
+        if (!$donation instanceof Donation || !Checkout::matchesDonation($attempt, $donation, false)) {
             return null;
         }
         $invoiceId = $donation->gatewayTransactionId;
@@ -495,7 +495,7 @@ final class Settlement
             if (
                 $current === null || $current->status->getValue() !== $trusted['from']
                 || !self::sameAttributes($original, $current->getAttributes())
-                || !Checkout::matchesDonation($trusted['attempt'], $incoming)
+                || !Checkout::matchesDonation($trusted['attempt'], $incoming, false)
                 || $incoming->status->getValue() !== $trusted['target']
                 || $incoming->gatewayTransactionId !== $trusted['attempt']['invoice_id']
                 || !self::sameAttributes($original, $incoming->getAttributes(), ['status', 'gatewayTransactionId'])
@@ -518,7 +518,7 @@ final class Settlement
             if ($attempt !== null) {
                 $current = self::boundDonation($attempt);
                 if (
-                    $current === null || !Checkout::matchesDonation($attempt, $incoming)
+                    $current === null || !Checkout::matchesDonation($attempt, $incoming, false)
                     || !self::sameAttributes($original, $current->getAttributes())
                     || !self::sameProtectedFields($current, $incoming)
                 ) {
@@ -598,7 +598,7 @@ final class Settlement
     {
         foreach ([
             'status', 'gatewayTransactionId', 'gatewayId', 'amount', 'formId', 'mode', 'type', 'donorId', 'purchaseKey',
-            'feeAmountRecovered', 'exchangeRate', 'subscriptionId', 'levelId', 'campaignId',
+            'feeAmountRecovered', 'exchangeRate', 'subscriptionId', 'levelId',
         ] as $field) {
             if (!self::sameValue($current->$field, $incoming->$field)) {
                 return false;
@@ -631,7 +631,11 @@ final class Settlement
 
     public static function guardLegacyEdit($data): void
     {
-        $id = absint($data['give_payment_id'] ?? 0);
+        if (!is_array($data)) {
+            return;
+        }
+        $paymentId = $data['give_payment_id'] ?? 0;
+        $id = is_scalar($paymentId) ? absint($paymentId) : 0;
         if (Install::settlementReady() && $id > 0 && current_user_can('edit_give_payments', $id) && AttemptStore::byDonation($id) !== null) {
             check_admin_referer('give_update_payment_details_nonce');
             self::denyAdmin();
@@ -640,10 +644,15 @@ final class Settlement
 
     public static function guardLegacyDelete($data): void
     {
-        $id = absint($data['purchase_id'] ?? 0);
+        if (!is_array($data)) {
+            return;
+        }
+        $purchaseId = $data['purchase_id'] ?? 0;
+        $nonce = $data['_wpnonce'] ?? null;
+        $id = is_scalar($purchaseId) ? absint($purchaseId) : 0;
         if (
-            Install::settlementReady() && $id > 0 && current_user_can('delete_give_payments', $id)
-            && wp_verify_nonce($data['_wpnonce'] ?? '', 'give_donation_nonce') && AttemptStore::byDonation($id) !== null
+            Install::settlementReady() && $id > 0 && is_string($nonce) && current_user_can('delete_give_payments', $id)
+            && wp_verify_nonce($nonce, 'give_donation_nonce') && AttemptStore::byDonation($id) !== null
         ) {
             self::denyAdmin();
         }
@@ -661,11 +670,14 @@ final class Settlement
 
     public static function guardFinancialMeta($decision, $id, $key)
     {
-        if ($decision !== null || !Install::settlementReady() || !in_array($key, [
+        if ($decision !== null || !Install::settlementReady() || !Plugin::supportsNativeRuntime() || !class_exists(DonationMetaKeys::class)) {
+            return $decision;
+        }
+        if (!in_array($key, [
             DonationMetaKeys::AMOUNT, DonationMetaKeys::CURRENCY, DonationMetaKeys::EXCHANGE_RATE, DonationMetaKeys::FEE_AMOUNT_RECOVERED,
             DonationMetaKeys::GATEWAY, DonationMetaKeys::DONOR_ID, DonationMetaKeys::MODE, DonationMetaKeys::FORM_ID,
             DonationMetaKeys::PURCHASE_KEY, DonationMetaKeys::GATEWAY_TRANSACTION_ID, DonationMetaKeys::SUBSCRIPTION_ID,
-            DonationMetaKeys::LEVEL_ID, DonationMetaKeys::CAMPAIGN_ID, DonationMetaKeys::IS_RECURRING, DonationMetaKeys::SUBSCRIPTION_INITIAL_DONATION,
+            DonationMetaKeys::LEVEL_ID, DonationMetaKeys::IS_RECURRING, DonationMetaKeys::SUBSCRIPTION_INITIAL_DONATION,
         ], true)) {
             return $decision;
         }

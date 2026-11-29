@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Give\Donations\Models\Donation;
 use Give\Donations\Models\DonationNote;
+use Give\Donations\ValueObjects\DonationMode;
 use Give\Donations\ValueObjects\DonationStatus;
 use Give\Donations\ValueObjects\DonationType;
 use Give\Framework\Support\ValueObjects\Money;
@@ -318,6 +319,147 @@ final class GivewpRefund
         echo "PASS BUG-1269 refund external_order_id 200 UTF-16 code unit boundaries in RefundProjector\n";
     }
 
+    private static function tonBase64(int $tag, int $workchain, string $accountBytes): string
+    {
+        $payload = chr($tag) . chr($workchain & 0xff) . $accountBytes;
+        $crc = 0;
+        for ($i = 0, $length = strlen($payload); $i < $length; $i++) {
+            $crc ^= ord($payload[$i]) << 8;
+            for ($bit = 0; $bit < 8; $bit++) {
+                $crc = (($crc & 0x8000) !== 0 ? ($crc << 1) ^ 0x1021 : $crc << 1) & 0xffff;
+            }
+        }
+        $bytes = $payload . chr($crc >> 8) . chr($crc & 0xff);
+
+        return strtr(base64_encode($bytes), '+/', '-_');
+    }
+
+    public static function testTonCanonicalRecipientIdentity(): void
+    {
+        $accountHex = str_repeat('ab', 32);
+        $accountBytes = hex2bin($accountHex);
+        $raw = '0:' . $accountHex;
+        $bounceable = self::tonBase64(0x11, 0, $accountBytes);
+        $nonBounceable = self::tonBase64(0x51, 0, $accountBytes);
+        $testOnly = self::tonBase64(0x91, 0, $accountBytes);
+        $otherAccount = self::tonBase64(0x11, 0, hex2bin(str_repeat('cd', 32)));
+        $badCrc = substr($bounceable, 0, -1) . (substr($bounceable, -1) === 'A' ? 'B' : 'A');
+
+        // 1. TON_TESTNET (sandbox): POST returns bounceable EQ..., detail GET returns raw 0:<hex> -> matches canonical hash & completes!
+        RefundFixture::reset('9', '9', null, 'TON_TESTNET', false, $bounceable);
+        self::check(self::state(RefundFixture::call('request'), 'full') === 'pending', 'TON_TESTNET bounceable POST did not start pending.');
+        $expectedHash = hash_hmac('sha256', 'paymos-givewp-refund|sandbox|TON_TESTNET|0:' . $accountHex, wp_salt('auth'));
+        self::check(RefundIntentStore::byAttempt(1, 'full')['recipient_hash'] === $expectedHash,
+            'TON_TESTNET recipient hash did not use canonical workchain:account form.');
+        RefundFixture::terminal('full', 'completed');
+        RefundFixture::$readOverride = ['first_sender' => $raw, 'destination_address' => $raw];
+        self::check(self::state(RefundFixture::call('poll'), 'full') === 'completed' && Donation::find(51)->status->isRefunded(),
+            'TON_TESTNET raw detail read did not match canonical bounceable recipient pin.');
+
+        // 2. TON_TESTNET history consistency: completed overpayment used EQ..., subsequent full refund uses UQ... -> succeeds.
+        RefundFixture::reset('10', '9', null, 'TON_TESTNET', false, $nonBounceable);
+        RefundFixture::$remote['wdr_ext_over'] = [
+            'withdrawal_id' => 'wdr_ext_over', 'invoice_id' => 'inv_fixture', 'project_id' => 'prj_fixture',
+            'type' => 'refund', 'mode' => 'overpayment', 'external_order_id' => 'ext_over_ton', 'status' => 'completed',
+            'is_final' => true, 'is_test' => true, 'completed_at' => time(), 'amount' => '1', 'currency' => 'USDT',
+            'network' => 'TON_TESTNET', 'first_sender' => $bounceable, 'destination_address' => $bounceable,
+        ];
+        self::check(self::state(RefundFixture::call('request'), 'full') === 'pending',
+            'TON_TESTNET full refund failed when prior history used bounceable vs non-bounceable encoding of same account.');
+
+        // 3. Different TON account on detail GET MUST mismatch and go to review.
+        RefundFixture::terminal('full', 'completed');
+        RefundFixture::$readOverride = ['first_sender' => $otherAccount, 'destination_address' => $otherAccount];
+        self::check(self::state(RefundFixture::call('poll'), 'full') === 'review'
+            && RefundIntentStore::byAttempt(1, 'full')['review_reason'] === 'refund_evidence_mismatch'
+            && Donation::find(51)->status->isComplete(),
+            'Different TON account was accepted on detail read.');
+
+        // 4. TON live mainnet: bounceable EQ... -> raw 0:<hex> matches and completes.
+        RefundFixture::reset('9', '9', null, 'TON', true, $bounceable);
+        self::check(self::state(RefundFixture::call('request'), 'full') === 'pending', 'Live TON bounceable refund did not start pending.');
+        RefundFixture::terminal('full', 'completed');
+        RefundFixture::$readOverride = ['first_sender' => $raw, 'destination_address' => $raw];
+        self::check(self::state(RefundFixture::call('poll'), 'full') === 'completed' && Donation::find(51)->status->isRefunded(),
+            'Live TON raw detail read did not match bounceable recipient pin.');
+
+        // 5. TON live mainnet: test_only (kQ...) MUST fail closed (rejected in verifiedRefund, never pinned or refunded).
+        RefundFixture::reset('9', '9', null, 'TON', true, $testOnly);
+        self::check(self::state(RefundFixture::call('request'), 'full') === 'unknown'
+            && RefundIntentStore::byAttempt(1, 'full')['withdrawal_id'] === null
+            && RefundIntentStore::byAttempt(1, 'full')['review_reason'] === 'refund_snapshot_invalid'
+            && Donation::find(51)->status->isComplete(),
+            'Live mainnet TON accepted a test_only address.');
+
+        // 6. Invalid / bad-CRC TON address MUST fail closed.
+        RefundFixture::reset('9', '9', null, 'TON_TESTNET', false, $badCrc);
+        self::check(self::state(RefundFixture::call('request'), 'full') === 'unknown'
+            && RefundIntentStore::byAttempt(1, 'full')['withdrawal_id'] === null
+            && RefundIntentStore::byAttempt(1, 'full')['review_reason'] === 'refund_snapshot_invalid',
+            'Invalid CRC16 TON address was not rejected.');
+
+        echo "PASS Fix 2 TON/TON_TESTNET canonical recipient matching, live test_only rejection and CRC validation\n";
+    }
+
+    public static function testDeletedV3FormAndUnknownRefundBackoff(): void
+    {
+        // Fix 7: deleting V3 form 33 after donation was recorded must NOT break historical refunds.
+        RefundFixture::reset();
+        RefundFixture::$deletedForms = [33];
+        self::check(self::state(RefundFixture::call('status'), 'full') === 'none', 'Status refused historical refund after V3 form deletion.');
+        self::check(self::state(RefundFixture::call('request'), 'full') === 'pending', 'Request refused historical refund after V3 form deletion.');
+        RefundFixture::terminal('full', 'completed');
+        self::check(self::state(RefundFixture::call('poll'), 'full') === 'completed' && Donation::find(51)->status->isRefunded(),
+            'Historical refund could not complete after V3 form deletion.');
+
+        // Fix 5: post-uninstall retained attempt (handle_hash = null) is ignored by AttemptStore::byDonation().
+        $GLOBALS['wpdb']->attempt['handle_hash'] = null;
+        $GLOBALS['wpdb']->attempt['form_id'] = 0;
+        self::check(AttemptStore::byDonation(51) === null, 'Retained post-uninstall attempt was returned by AttemptStore::byDonation().');
+
+        // Fix 8: unknown refund without withdrawal_id uses stepped backoff and escalates to review/refund_unknown_timeout at 24h.
+        RefundFixture::reset();
+        RefundFixture::$losePostResponse = true;
+        self::check(self::state(RefundFixture::call('request'), 'full') === 'unknown', 'Fixture did not enter unknown state.');
+        $intent = RefundIntentStore::byAttempt(1, 'full');
+        RefundFixture::$remote = [];
+
+        foreach ([
+            [100, 60],
+            [700, 120],
+            [2000, 300],
+            [8000, 900],
+            [30000, 3600],
+        ] as [$age, $expectedDelay]) {
+            $now = time();
+            $GLOBALS['wpdb']->refunds[$intent['id']]['created_at'] = $now - $age;
+            $GLOBALS['wpdb']->refunds[$intent['id']]['reconcile_after'] = $now - 1;
+            self::check(Reconciler::run(1) === ['checked' => 1, 'busy' => 0, 'errors' => 0], 'Unknown refund poll failed at age ' . $age);
+            $updated = RefundIntentStore::byId($intent['id']);
+            $delta = (int) $updated['reconcile_after'] - $now;
+            self::check($updated['state'] === 'unknown' && $delta >= $expectedDelay && $delta <= $expectedDelay + 5,
+                'Unexpected unknown refund backoff at age ' . $age . ': got delta ' . $delta . ', expected ' . $expectedDelay);
+        }
+
+        $now = time();
+        $GLOBALS['wpdb']->refunds[$intent['id']]['created_at'] = $now - 86400;
+        $GLOBALS['wpdb']->refunds[$intent['id']]['reconcile_after'] = $now - 1;
+        self::check(Reconciler::run(1) === ['checked' => 1, 'busy' => 0, 'errors' => 0], '24h unknown refund poll failed.');
+        $timedOut = RefundIntentStore::byId($intent['id']);
+        self::check($timedOut['state'] === 'review' && $timedOut['review_reason'] === 'refund_unknown_timeout'
+            && $timedOut['reconcile_after'] === null,
+            '24h unknown refund did not escalate to review/refund_unknown_timeout with reconcile_after=null.');
+        self::check(Reconciler::run(1)['checked'] === 0, 'Escalated refund_unknown_timeout remained scheduled.');
+
+        // Manual poll on timed-out review refund while still absent must stay review/refund_unknown_timeout with reconcile_after=null.
+        self::check(self::state(RefundFixture::call('poll'), 'full') === 'review', 'Manual poll left review state for absent 24h refund.');
+        $afterManual = RefundIntentStore::byId($intent['id']);
+        self::check($afterManual['review_reason'] === 'refund_unknown_timeout' && $afterManual['reconcile_after'] === null,
+            'Manual poll re-armed automatic polling on a 24h timed-out refund.');
+
+        echo "PASS Fix 5, 7, 8 deleted V3 form refunds, retained attempt isolation, and unknown refund backoff/24h timeout\n";
+    }
+
     public static function check(bool $condition, string $failure): void
     {
         if (!$condition) {
@@ -355,9 +497,19 @@ final class RefundFixture
     public static $detailPins = [];
     public static $detailDenials = [];
     public static $postSnapshot;
+    public static $deletedForms = [];
+    public static $live = false;
+    public static $network = 'SOL';
+    public static $sender = 'first-original-sender';
 
-    public static function reset(string $paid = '9', string $expected = '9', ?string $status = null): void
-    {
+    public static function reset(
+        string $paid = '9',
+        string $expected = '9',
+        ?string $status = null,
+        string $network = 'SOL',
+        bool $live = false,
+        string $sender = 'first-original-sender'
+    ): void {
         $GLOBALS['wpdb'] = new GivewpRefundDb();
         self::$options = [
             'home' => 'https://example.invalid/shop',
@@ -369,13 +521,18 @@ final class RefundFixture
         self::$losePostResponse = self::$noteFault = false;
         self::$canEdit = true;
         self::$notes = self::$posts = self::$remote = self::$requests = self::$readOverride = [];
-        self::$detailPins = self::$detailDenials = [];
+        self::$detailPins = self::$detailDenials = self::$deletedForms = [];
         self::$postSnapshot = null;
+        self::$live = $live;
+        self::$network = $network;
+        self::$sender = $sender;
+        $environment = $live ? 'live' : 'sandbox';
+        $prefix = $live ? 'live' : 'test';
         $connection = ConnectionStore::lock(7);
         GivewpRefund::check($connection->acquire(), 'Could not lock the fixture connection.');
         try {
-            $binding = ConnectionStore::connect(7, self::$options['home'], 'sandbox', ['sandbox' => [
-                'api_key' => 'pk_test_fixture', 'api_secret' => 'sk_test_fixture', 'project_id' => 'prj_fixture',
+            $binding = ConnectionStore::connect(7, self::$options['home'], $environment, [$environment => [
+                'api_key' => 'pk_' . $prefix . '_fixture', 'api_secret' => 'sk_' . $prefix . '_fixture', 'project_id' => 'prj_fixture',
                 'webhook_secret' => 'whsec_fixture', 'capabilities' => ['invoice_refunds_v1'], 'refund_contract_version' => 1,
             ]], $connection);
         } finally {
@@ -384,8 +541,9 @@ final class RefundFixture
 
         $attempt = $binding + [
             'id' => 1, 'site' => 7, 'form_id' => 33, 'form_version' => 3, 'donation_id' => 51, 'donor_id' => 77,
-            'principal_id' => 0, 'native_mode' => 'test', 'amount' => '12.68', 'currency' => 'USD',
+            'principal_id' => 0, 'native_mode' => $live ? 'live' : 'test', 'amount' => '12.68', 'currency' => 'USD',
             'purchase_hash' => hash_hmac('sha256', 'paymos-givewp-v1|native-receipt|test-native-receipt', wp_salt('nonce')),
+            'handle_hash' => hash('sha256', 'fixture-handoff'),
             'external_order_id' => 'givewp_invoice', 'invoice_id' => 'inv_fixture', 'status' => 'open', 'remote_status' => 'paid',
             'payment_url' => 'https://checkout.paymos.io/invoice/inv_fixture', 'reconcile_after' => 0,
             'review_reason' => null, 'created_at' => time(), 'updated_at' => time(),
@@ -393,19 +551,20 @@ final class RefundFixture
         $GLOBALS['wpdb']->attempt = $attempt;
         self::$native = new Donation([
             'id' => 51, 'formId' => 33, 'donorId' => 77, 'purchaseKey' => 'test-native-receipt',
-            'gatewayId' => 'paymos', 'status' => DonationStatus::PENDING(), 'type' => DonationType::SINGLE(),
+            'gatewayId' => 'paymos', 'mode' => $live ? DonationMode::LIVE() : DonationMode::TEST(),
+            'status' => DonationStatus::PENDING(), 'type' => DonationType::SINGLE(),
             'amount' => new Money('1268', 'USD'), 'firstName' => 'Fixture', 'email' => 'fixture@example.invalid',
         ]);
         self::$invoice = [
-            'invoice_id' => 'inv_fixture', 'project_id' => 'prj_fixture', 'is_test' => true, 'is_final' => true,
+            'invoice_id' => 'inv_fixture', 'project_id' => 'prj_fixture', 'is_test' => !$live, 'is_final' => true,
             'status' => $status ?? ($paid === $expected ? 'paid' : 'paid_over'),
             'order' => ['external_id' => 'givewp_invoice', 'amount' => '12.68', 'currency' => 'USD'],
             'payment_url' => 'https://checkout.paymos.io/invoice/inv_fixture',
-            'payment' => ['currency' => 'USDT', 'network' => 'SOL', 'chain_id' => -2, 'expected' => $expected, 'paid' => $paid, 'remaining' => '0'],
+            'payment' => ['currency' => 'USDT', 'network' => $network, 'chain_id' => -2, 'expected' => $expected, 'paid' => $paid, 'remaining' => '0'],
         ];
 
         $proof = Settlement::proofBinding($attempt) + ['coverage' => [
-            'currency' => 'USDT', 'network' => 'SOL', 'chainId' => -2, 'contract' => null, 'expected' => $expected,
+            'currency' => 'USDT', 'network' => $network, 'chainId' => -2, 'contract' => null, 'expected' => $expected,
         ]];
         $lock = AttemptStore::lock(51);
         GivewpRefund::check($lock->acquire(), 'Could not lock the fixture donation.');
@@ -449,8 +608,8 @@ final class RefundFixture
         self::$remote[$id] = [
             'withdrawal_id' => $id, 'invoice_id' => $body['invoice_id'], 'mode' => $mode,
             'external_order_id' => $body['external_order_id'], 'project_id' => 'prj_fixture', 'type' => 'refund',
-            'is_test' => true, 'is_final' => false, 'status' => 'created', 'currency' => 'USDT', 'network' => 'SOL',
-            'amount' => $amount, 'first_sender' => 'first-original-sender', 'destination_address' => 'first-original-sender',
+            'is_test' => !self::$live, 'is_final' => false, 'status' => 'created', 'currency' => 'USDT', 'network' => self::$network,
+            'amount' => $amount, 'first_sender' => self::$sender, 'destination_address' => self::$sender,
         ];
         if (self::$losePostResponse) {
             self::$losePostResponse = false;
@@ -509,6 +668,10 @@ final class GivewpRefundDb
         if (strpos($sql, 'WHERE id = %d') !== false && $args[0] === RefundIntentStore::table()) {
             return $this->refunds[$args[1]] ?? null;
         }
+        if ($sql === 'SELECT * FROM %i WHERE donation_id = %d AND handle_hash IS NOT NULL' && $args[0] === AttemptStore::table()) {
+            return $this->attempt['handle_hash'] !== null && (int) $this->attempt['donation_id'] === (int) $args[1]
+                ? $this->attempt : null;
+        }
         GivewpRefund::check($sql === 'SELECT * FROM %i WHERE %i = %s' && $args[0] === AttemptStore::table(), 'Unexpected fixture query.');
         [, $column, $value] = $args;
 
@@ -534,7 +697,7 @@ final class GivewpRefundDb
 
             return $held ? '1' : '0';
         }
-        GivewpRefund::check(strpos($sql, 'BINARY RIGHT(comment_content') !== false, 'Unexpected fixture scalar query.');
+        GivewpRefund::check(strpos($sql, 'CAST(RIGHT(comment_content, %d) AS BINARY) = CAST(%s AS BINARY)') !== false, 'Unexpected fixture scalar query.');
         foreach (RefundFixture::$notes as $note) {
             if ($note->donationId === $args[1] && substr($note->content, -$args[3]) === $args[4]) {
                 return (string) $note->id;
@@ -640,8 +803,9 @@ final class WP_Error
 
 function wp_safe_remote_request(string $url, array $options)
 {
+    $expectedKey = RefundFixture::$live ? 'pk_live_fixture' : 'pk_test_fixture';
     GivewpRefund::check(parse_url($url, PHP_URL_HOST) === 'api.paymos.io' && $options['redirection'] === 0
-        && strpos($options['headers']['Authorization'], 'pk_test_fixture') !== false, 'The refund used a wrong API generation or origin.');
+        && strpos($options['headers']['Authorization'], $expectedKey) !== false, 'The refund used a wrong API generation or origin.');
     $method = $options['method'];
     $path = parse_url($url, PHP_URL_PATH);
     RefundFixture::$requests[] = $method . ' ' . $path;
@@ -701,7 +865,8 @@ function wp_get_session_token(): string { return 'local-administrator-session'; 
 function wp_verify_nonce(string $value, string $action): bool { return $value === 'valid' && $action === 'wp_rest'; }
 function wp_salt(string $kind): string { return 'fixture-salt-' . $kind; }
 function wp_parse_url(string $url, int $component = -1) { return parse_url($url, $component); }
-function give_is_test_mode(): bool { return true; }
+function get_post(int $id) { return in_array($id, RefundFixture::$deletedForms, true) ? null : (object) ['ID' => $id]; }
+function give_is_test_mode(): bool { return !RefundFixture::$live; }
 function give_get_currencies_list(): array { return []; }
 function give_get_ip(): string { return '192.0.2.22'; }
 function __(string $value, string $domain = ''): string { return $value; }
@@ -751,7 +916,10 @@ function give(?string $class = null)
                     }
                 };
                 $this->form_meta = new class {
-                    public function get_meta(int $form, string $name, bool $single): bool { return $form === 33; }
+                    public function get_meta(int $form, string $name, bool $single): bool
+                    {
+                        return $form === 33 && !in_array($form, RefundFixture::$deletedForms, true);
+                    }
                 };
             }
 
@@ -791,3 +959,5 @@ GivewpRefund::testFinalPaidWithinServerTolerance();
 GivewpRefund::testAcceptedRefundRereadAfterTemporaryDenial();
 GivewpRefund::testNearPrecisionRefundHistory();
 GivewpRefund::testExternalRefundHistoryUtf16Boundary();
+GivewpRefund::testTonCanonicalRecipientIdentity();
+GivewpRefund::testDeletedV3FormAndUnknownRefundBackoff();

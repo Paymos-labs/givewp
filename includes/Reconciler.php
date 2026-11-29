@@ -17,9 +17,15 @@ final class Reconciler
         add_action(self::HOOK, [self::class, 'run'], 10, 0);
     }
 
-    public static function interval(array $schedules): array
+    public static function interval($schedules): array
     {
-        $schedules[self::INTERVAL] = ['interval' => 300, 'display' => __('Paymos every five minutes', 'paymos-stablecoin-donations')];
+        if (!is_array($schedules)) {
+            $schedules = [];
+        }
+        $display = function_exists('did_action') && did_action('init')
+            ? __('Paymos every five minutes', 'paymos-stablecoin-donations')
+            : 'Paymos every five minutes';
+        $schedules[self::INTERVAL] = ['interval' => 300, 'display' => $display];
 
         return $schedules;
     }
@@ -87,14 +93,50 @@ final class Reconciler
         return $summary;
     }
 
+    /** Stepped polling delay in seconds for unresolved creating/unknown records; null at >= 24h timeout. */
+    public static function unknownBackoff(int $age): ?int
+    {
+        if ($age >= 86400) {
+            return null;
+        }
+        if ($age < 600) {
+            return 60;
+        }
+        if ($age < 1800) {
+            return 120;
+        }
+        if ($age < 7200) {
+            return 300;
+        }
+        if ($age < 21600) {
+            return 900;
+        }
+
+        return 3600;
+    }
+
     private static function reconcilePayment(array $attempt, \PaymosGivewpVendor\Paymos\Plugin\WordPressOrderLock $lock): void
     {
         try {
             Settlement::verifyAndApply($attempt, $lock);
         } finally {
             $current = AttemptStore::byId($attempt['id']);
-            if ($current !== null && $current['reconcile_after'] !== null && (int) $current['reconcile_after'] <= time()) {
-                AttemptStore::update($current, ['reconcile_after' => time() + 60], $lock);
+            if ($current !== null && $current['reconcile_after'] !== null) {
+                $now = time();
+                if ($current['invoice_id'] === null && $current['status'] === 'creating') {
+                    $delay = self::unknownBackoff($now - (int) $current['created_at']);
+                    if ($delay === null) {
+                        AttemptStore::update($current, [
+                            'status' => 'review',
+                            'review_reason' => 'creating_timeout',
+                            'reconcile_after' => null,
+                        ], $lock);
+                    } else {
+                        AttemptStore::update($current, ['reconcile_after' => $now + $delay], $lock);
+                    }
+                } elseif ((int) $current['reconcile_after'] <= $now) {
+                    AttemptStore::update($current, ['reconcile_after' => $now + 60], $lock);
+                }
             }
         }
     }

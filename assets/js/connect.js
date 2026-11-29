@@ -57,11 +57,19 @@
             options.body = JSON.stringify(data);
         }
         const response = await fetch(endpoint, options);
-        const result = await response.json();
+        let result = null;
+        try {
+            result = await response.json();
+        } catch {
+            result = null;
+        }
         if (!response.ok) {
-            const error = new Error(typeof result.message === 'string' ? result.message : messages.failed);
-            error.code = result.code;
+            const error = new Error(result && typeof result.message === 'string' ? result.message : messages.failed);
+            error.code = result && typeof result.code === 'string' ? result.code : undefined;
             throw error;
+        }
+        if (!result || typeof result !== 'object') {
+            throw new Error(messages.failed);
         }
 
         return result;
@@ -85,9 +93,14 @@
         setHidden(approval, true);
 
         if (value) {
-            const url = new URL(value.verification_url);
+            let url;
+            try {
+                url = new URL(value.verification_url);
+            } catch {
+                throw new Error(messages.failed);
+            }
             if (
-                url.origin !== config.approvalOrigin || url.pathname !== '/connect/cms/verify'
+                url.protocol !== 'https:' || url.origin !== config.approvalOrigin || url.pathname !== '/connect/cms/verify'
                 || url.username || url.password || url.hash
             ) {
                 throw new Error(messages.failed);

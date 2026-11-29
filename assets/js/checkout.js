@@ -2,6 +2,9 @@
     'use strict';
 
     const config = window.PaymosGivewpCheckoutConfig;
+    if (!config) {
+        return;
+    }
     const attempts = new Map();
     let pendingLegacyForms = new WeakSet();
     let activeDocument = true;

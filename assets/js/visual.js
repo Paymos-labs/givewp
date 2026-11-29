@@ -23,5 +23,9 @@
         },
     };
 
+    if (!window.givewp || !window.givewp.gateways || typeof window.givewp.gateways.register !== 'function') {
+        return;
+    }
+
     window.givewp.gateways.register(gateway);
 })();

@@ -44,7 +44,7 @@ final class WebhookController
         if (!Install::settlementReady() || !Plugin::supportsNativeRuntime()) {
             return self::reply(503, 'unavailable');
         }
-        $raw = $request->get_body();
+        $raw = (string) $request->get_body();
         $signature = $request->get_header('x-webhook-signature');
         if ($raw === '' || strlen($raw) > 65536) {
             return self::reply(strlen($raw) > 65536 ? 413 : 400, 'invalid_body');
@@ -68,22 +68,35 @@ final class WebhookController
         if ($invoiceEvent && !self::validInvoiceData($data, $type)) {
             return self::reply(400, 'invalid_event');
         }
-        if (!self::id($invoiceId, 'inv')) {
-            return self::reply(200, 'ignored');
-        }
+
+        $blog = (int) get_current_blog_id();
+        $projectId = $invoiceEvent
+            ? $data['project_id']
+            : (self::id($data['project_id'] ?? null, 'prj') ? $data['project_id'] : null);
+        $environment = $invoiceEvent
+            ? ($data['is_test'] ? 'sandbox' : 'live')
+            : (is_bool($data['is_test'] ?? null) ? ($data['is_test'] ? 'sandbox' : 'live') : null);
 
         try {
-            $attempt = AttemptStore::byInvoice($invoiceId);
-            if ($attempt === null && $invoiceEvent) {
+            $attempt = self::id($invoiceId, 'inv') ? AttemptStore::byInvoice($invoiceId) : null;
+            if ($attempt === null && $invoiceEvent && strlen($data['order']['external_id']) <= 80) {
                 $attempt = AttemptStore::byExternalOrder($data['order']['external_id']);
             }
             if ($attempt === null) {
+                if (!ConnectionStore::verifyWebhook($blog, $signature, $raw, $projectId, $environment)) {
+                    return self::reply(401, 'invalid_signature');
+                }
+
                 // No local association to authenticate or mutate.
                 return self::reply(200, 'ignored');
             }
 
             $keys = ConnectionStore::forAttempt($attempt);
             if ($keys === null) {
+                if (!ConnectionStore::verifyWebhook($blog, $signature, $raw, $projectId, $environment)) {
+                    return self::reply(401, 'invalid_signature');
+                }
+
                 return self::reply(503, 'unavailable');
             }
             if (!(new WebhookVerifier($keys['webhook_secret']))->verify($signature, $raw)) {
@@ -145,16 +158,27 @@ final class WebhookController
     {
         $order = $data['order'] ?? null;
         $status = $data['status'] ?? null;
+        $externalId = is_array($order) ? ($order['external_id'] ?? null) : null;
 
         return self::id($data['invoice_id'] ?? null, 'inv')
             && self::id($data['project_id'] ?? null, 'prj')
             && is_string($status) && in_array($status, self::STATUS_BY_TYPE[$type], true)
             && ($data['is_final'] ?? null) === in_array($status, ['paid', 'paid_over', 'underpaid', 'expired', 'cancelled'], true)
             && is_bool($data['is_test'] ?? null)
-            && is_array($order) && is_string($order['external_id'] ?? null)
-            && preg_match('/\A[A-Za-z0-9_-]{1,80}\z/', $order['external_id']) === 1
+            && is_string($externalId) && trim($externalId) !== ''
+            && self::withinUtf16Units($externalId, 200)
+            && preg_match('/[\x00-\x1f\x7f]/', $externalId) !== 1
             && is_string($order['amount'] ?? null) && preg_match('/\A[0-9]{1,28}(?:\.[0-9]{1,18})?\z/', $order['amount']) === 1
             && is_string($order['currency'] ?? null) && preg_match('/\A[A-Z]{3}\z/', $order['currency']) === 1;
+    }
+
+    private static function withinUtf16Units(string $value, int $max): bool
+    {
+        // .NET string limits count UTF-16 code units, including two for astral characters.
+        $characters = preg_match_all('/./us', $value);
+        $surrogatePairs = preg_match_all('/[\x{10000}-\x{10FFFF}]/u', $value);
+
+        return $characters !== false && $surrogatePairs !== false && ($characters + $surrogatePairs) <= $max;
     }
 
     private static function matches(array $attempt, array $data): bool

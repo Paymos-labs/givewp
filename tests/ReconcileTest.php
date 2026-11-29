@@ -147,6 +147,50 @@ final class GivewpReconcile
         echo "PASS late payment and unfinished invoices with partial funds never complete the donation\n";
     }
 
+    public static function testCreatingSteppedBackoffAndTimeout(): void
+    {
+        foreach ([
+            [100, 60],
+            [700, 120],
+            [2000, 300],
+            [8000, 900],
+            [30000, 3600],
+        ] as [$age, $expectedDelay]) {
+            GivewpSettlementFixture::reset(33, true);
+            GivewpSettlementFixture::$listItems = [];
+            $now = time();
+            $GLOBALS['wpdb']->attempts[1]['created_at'] = $now - $age;
+            $GLOBALS['wpdb']->attempts[1]['reconcile_after'] = $now - 1;
+
+            $run = Reconciler::run(1);
+            $row = AttemptStore::byId(1);
+            $delta = (int) $row['reconcile_after'] - $now;
+            self::check($run === ['checked' => 1, 'busy' => 0, 'errors' => 0], 'Backoff poll failed for age ' . $age);
+            self::check($row['status'] === 'creating' && $delta >= $expectedDelay && $delta <= $expectedDelay + 5,
+                'Unexpected stepped backoff for age ' . $age . ': got delta ' . $delta . ', expected ' . $expectedDelay);
+        }
+
+        // At >= 24h (86400s), escalate to review (creating_timeout) and stop polling.
+        foreach ([false, true] as $apiFail) {
+            GivewpSettlementFixture::reset(33, true);
+            GivewpSettlementFixture::$listItems = [];
+            GivewpSettlementFixture::$listFail = $apiFail;
+            $now = time();
+            $GLOBALS['wpdb']->attempts[1]['created_at'] = $now - 86400;
+            $GLOBALS['wpdb']->attempts[1]['reconcile_after'] = $now - 1;
+
+            $run = Reconciler::run(1);
+            $row = AttemptStore::byId(1);
+            self::check($run['checked'] === 1 && $run['errors'] === ($apiFail ? 1 : 0), '24h creating poll did not run cleanly.');
+            self::check($row['status'] === 'review' && $row['review_reason'] === 'creating_timeout'
+                && $row['reconcile_after'] === null,
+                '24h creating attempt did not escalate to review/creating_timeout with reconcile_after=null.');
+            self::check(Reconciler::run(1)['checked'] === 0, 'Escalated creating_timeout attempt remained scheduled.');
+        }
+
+        echo "PASS Fix 8 creating attempts use stepped backoff and escalate to review/creating_timeout at 24h\n";
+    }
+
     private static function check(bool $condition, string $failure): void
     {
         GivewpWebhook::check($condition, $failure);
@@ -159,3 +203,4 @@ GivewpReconcile::testMissedWebhookUsesOriginalGeneration();
 GivewpReconcile::testMissedTerminalPaymentNeedsReview();
 GivewpReconcile::testFinalPaidTrustsServerTolerance();
 GivewpReconcile::testUnsettledPaidEvidenceStaysPending();
+GivewpReconcile::testCreatingSteppedBackoffAndTimeout();

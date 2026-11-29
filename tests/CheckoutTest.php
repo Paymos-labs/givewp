@@ -17,6 +17,7 @@ use PaymosGivewp\AttemptStore;
 use PaymosGivewp\Checkout;
 use PaymosGivewp\ConnectionStore;
 use PaymosGivewp\Gateway;
+use PaymosGivewpVendor\Paymos\Exception\ApiException;
 
 final class GivewpCheckout
 {
@@ -36,10 +37,14 @@ final class GivewpCheckout
     public static $donors = [];
     public static $dropSessionWrite;
     public static $formatting = [];
+    public static $currencies = [];
     public static $registry;
     public static $requests = [];
     public static $invoices = [];
     public static $loseNextResponse = false;
+    public static $createResponse = null;
+    public static $deletedForms = [];
+    public static $v2OverrideForms = [];
 
     public static function testTimeoutUsesSavedId(): void
     {
@@ -173,8 +178,12 @@ final class GivewpCheckout
         self::$donationReads = [];
         self::$dropSessionWrite = null;
         self::$formatting = ['currency' => 'USD', 'thousands_separator' => ',', 'decimal_separator' => '.', 'number_decimals' => 2];
+        self::$currencies = [];
         self::$donors = [7 => new Donor(['id' => 7, 'userId' => 86, 'email' => 'changed-profile@example.invalid'])];
         self::$loseNextResponse = false;
+        self::$createResponse = null;
+        self::$deletedForms = [];
+        self::$v2OverrideForms = [];
         $lock = ConnectionStore::lock(7);
         self::check($lock->acquire(), 'Fixture connection mutex unavailable.');
         try {
@@ -673,6 +682,113 @@ final class GivewpCheckout
         echo "PASS V3 receipt uses its unchanged native route without legacy mutation\n";
     }
 
+    public static function testZeroDecimalFormattedAmountAndDeletedFormMatching(): void
+    {
+        // Fix 12: zero-decimal currency with empty decimal separator and thousands separator (GiveWP built-in JPY setting).
+        [$handle, $csrf] = self::receiptFixture(0, 22, '1000', 'JPY');
+        self::$currencies = [
+            'JPY' => ['setting' => ['currency_position' => 'before', 'decimal_separator' => '', 'thousands_separator' => ',', 'number_decimals' => 0]],
+        ];
+        self::check(give_get_price_decimal_separator('JPY') === '' && give_get_price_thousand_separator('JPY') === ',',
+            'Fixture did not exercise empty decimal separator for zero-decimal JPY.');
+        self::$receiptSession = self::expectedPurchase(0, '1000');
+        self::$receiptSession['post_data']['give-amount'] = '1,000';
+        $before = serialize(self::$receiptSession);
+        self::check(Checkout::receipt($handle, $csrf) === self::HOME . '/success?payment-confirmation=paymos'
+            && self::$sessionWrites === [] && serialize(self::$receiptSession) === $before,
+            'Zero-decimal formatted amount with empty decimal separator was rejected or mutated.');
+        foreach (['1,000.00', '1,000.', '1,00'] as $bad) {
+            self::$receiptSession = self::expectedPurchase(0, '1000');
+            self::$receiptSession['post_data']['give-amount'] = $bad;
+            self::deniedReceipt($handle, $csrf, 'invalid zero-decimal amount ' . $bad);
+        }
+
+        // Fix 7: deleted V3 form skips live formVersion only when requireLiveForm === false; receipt/status stay strict.
+        [$handle, $csrf, $donation] = self::receiptFixture(0, 33);
+        $row = Checkout::status($handle);
+        self::check($row !== null && Checkout::matchesDonation($row, $donation, true), 'Live V3 donation should match strictly.');
+        // Live form exists but changed to V2 -> both strict and non-strict must reject.
+        self::$v2OverrideForms = [33];
+        self::check(!Checkout::matchesDonation($row, $donation, true) && !Checkout::matchesDonation($row, $donation, false),
+            'Live form version mismatch must still fail when form post exists.');
+        self::$v2OverrideForms = [];
+        // Permanently deleted V3 form -> strict (checkout/receipt) still fails; non-strict (settlement/refund/guard) passes.
+        self::$deletedForms = [33];
+        self::check(!Checkout::matchesDonation($row, $donation, true), 'Checkout/receipt matching weakened after V3 form deletion.');
+        self::check(Checkout::status($handle) === null && Checkout::receipt($handle, $csrf) === null,
+            'Status or receipt accepted a deleted V3 form.');
+        self::check(Checkout::matchesDonation($row, $donation, false),
+            'Settlement/refund matching did not allow a permanently deleted V3 form.');
+        echo "PASS zero-decimal formatted amount and deleted V3 form matching boundaries\n";
+    }
+
+    public static function testStartDefinitive4xxCancelsAttempt(): void
+    {
+        foreach ([400, 401, 403, 404, 422] as $status) {
+            self::reset();
+            self::$options['paymos_givewp_settlement_schema'] = '1';
+            $prepared = self::bootstrap(33, 'f');
+            $handle = self::submit(self::donation(33, 60 + $status), $prepared);
+            $row = Checkout::status($handle);
+            $csrf = Checkout::actionNonce($handle, $row, 'start');
+            self::$createResponse = [
+                'response' => ['code' => $status],
+                'body' => json_encode([
+                    'type' => 'https://paymos.io/docs/errors/codes#validation_failed',
+                    'title' => 'Client Error',
+                    'status' => $status,
+                    'detail' => 'Definitive rejection',
+                    'code' => 'validation_failed',
+                ]),
+            ];
+            $caught = false;
+            try {
+                Checkout::start($handle, $csrf);
+            } catch (ApiException $error) {
+                $caught = $error->statusCode() === $status;
+            }
+            $after = AttemptStore::byId($row['id']);
+            self::check($caught && $after['status'] === 'cancelled' && $after['reconcile_after'] === null,
+                'Definitive ' . $status . ' did not cancel attempt and clear reconcile_after.');
+        }
+
+        // idempotency_conflict, 409, and 500/503 MUST leave the attempt in creating so recovery can read back.
+        foreach ([
+            [400, 'idempotency_conflict'],
+            [422, 'idempotency_conflict'],
+            [409, 'conflict'],
+            [500, 'internal_error'],
+            [503, 'service_unavailable'],
+        ] as [$status, $code]) {
+            self::reset();
+            self::$options['paymos_givewp_settlement_schema'] = '1';
+            $prepared = self::bootstrap(33, 'e');
+            $handle = self::submit(self::donation(33, 200 + $status), $prepared);
+            $row = Checkout::status($handle);
+            $csrf = Checkout::actionNonce($handle, $row, 'start');
+            self::$createResponse = [
+                'response' => ['code' => $status],
+                'body' => json_encode([
+                    'type' => 'https://paymos.io/docs/errors/codes#' . $code,
+                    'title' => 'Error',
+                    'status' => $status,
+                    'detail' => 'Non-definitive error',
+                    'code' => $code,
+                ]),
+            ];
+            $caught = false;
+            try {
+                Checkout::start($handle, $csrf);
+            } catch (ApiException $error) {
+                $caught = $error->statusCode() === $status;
+            }
+            $after = AttemptStore::byId($row['id']);
+            self::check($caught && $after['status'] === 'creating',
+                'Non-definitive ' . $status . '/' . $code . ' unexpectedly cancelled the creating attempt.');
+        }
+        echo "PASS Checkout::start cancels definitive 4xx and preserves creating on idempotency_conflict/409/5xx\n";
+    }
+
     public static function check(bool $condition, string $failure): void
     {
         if (!$condition) {
@@ -742,7 +858,7 @@ final class GivewpCheckoutDb
     public function insert(string $table, array $row): int
     {
         $id = count($this->rows) + 1;
-        $this->rows[$id] = $row + ['id' => $id, 'invoice_id' => null, 'remote_status' => null, 'payment_url' => null];
+        $this->rows[$id] = $row + ['id' => $id, 'invoice_id' => null, 'remote_status' => null, 'payment_url' => null, 'reconcile_after' => 0];
 
         return 1;
     }
@@ -789,6 +905,12 @@ function wp_safe_remote_request(string $url, array $args)
         $id = $body['external_order_id'];
         $row = AttemptStore::byExternalOrder($id);
         GivewpCheckout::check($row !== null && $row['status'] === 'creating', 'The request started before the external ID was committed.');
+        if (GivewpCheckout::$createResponse !== null) {
+            $response = GivewpCheckout::$createResponse;
+            GivewpCheckout::$createResponse = null;
+
+            return $response;
+        }
         if (!isset(GivewpCheckout::$invoices[$id])) {
             $invoice = 'inv_fixture_' . (count(GivewpCheckout::$invoices) + 1);
             GivewpCheckout::$invoices[$id] = [
@@ -835,13 +957,14 @@ function give_is_test_mode(): bool { return GivewpCheckout::$giveTestMode; }
 function give_get_option(string $key, $default = false) { return $key === 'gateways_v3' ? ['paymos' => 1] : (GivewpCheckout::$formatting[$key] ?? $default); }
 function give_get_settings(): array { return GivewpCheckout::$formatting; }
 function give_get_currency($id = null): string { return GivewpCheckout::$formatting['currency'] ?? 'USD'; }
-function give_get_currencies($scope = null): array { return []; }
+function give_get_currencies($scope = null): array { return GivewpCheckout::$currencies; }
 function give_is_zero_based_currency($currency): bool { return false; }
 function wp_parse_args($args, array $defaults = []): array { return array_merge($defaults, $args); }
 function give_get_enabled_payment_gateways(int $form, int $version): array { return apply_filters('give_enabled_payment_gateways', ['paymos' => ['checkout_label' => 'Paymos']]); }
 function give_get_default_gateway(int $form, int $version): string { return 'paymos'; }
 function give_get_currencies_list(): array { return []; }
 function give_get_ip(): string { return '192.0.2.2'; }
+function get_post(int $id) { return in_array($id, GivewpCheckout::$deletedForms, true) ? null : (object) ['ID' => $id]; }
 function get_post_type(int $form): string { return in_array($form, [22, 33], true) ? 'give_forms' : 'page'; }
 function get_post_status(int $form): string { return 'publish'; }
 function get_current_blog_id(): int { return 7; }
@@ -851,7 +974,7 @@ function wp_unslash(string $value): string { return stripslashes($value); }
 function wp_parse_url(string $url, int $component = -1) { return parse_url($url, $component); }
 function __(string $value, string $domain = ''): string { return $value; }
 function is_wp_error($value): bool { return $value instanceof WP_Error; }
-function wp_remote_retrieve_response_code(array $response): int { return 200; }
+function wp_remote_retrieve_response_code(array $response): int { return $response['response']['code'] ?? 200; }
 function wp_remote_retrieve_body(array $response): string { return $response['body']; }
 function wp_remote_retrieve_headers(array $response): array { return []; }
 function home_url(string $path = ''): string { return get_option('home') . $path; }
@@ -891,7 +1014,12 @@ function give(?string $class = null)
                     public function getById(int $id): ?Donor { return GivewpCheckout::$donors[$id] ?? null; }
                 };
                 $this->form_meta = new class {
-                    public function get_meta(int $form, string $name, bool $single): bool { return $form === 33; }
+                    public function get_meta(int $form, string $name, bool $single): bool
+                    {
+                        return $form === 33
+                            && !in_array($form, GivewpCheckout::$deletedForms, true)
+                            && !in_array($form, GivewpCheckout::$v2OverrideForms, true);
+                    }
                 };
                 $this->session = new class {
                     public function has_session(): bool { return GivewpCheckout::$sessionId !== ''; }
@@ -956,3 +1084,5 @@ GivewpCheckout::testLegacyReceiptSessionContract();
 GivewpCheckout::testLegacyReceiptSessionRefusal();
 GivewpCheckout::testVisualReceiptDoesNotMutateLegacySession();
 GivewpCheckout::testLegacyReceiptReviewRegressions();
+GivewpCheckout::testZeroDecimalFormattedAmountAndDeletedFormMatching();
+GivewpCheckout::testStartDefinitive4xxCancelsAttempt();

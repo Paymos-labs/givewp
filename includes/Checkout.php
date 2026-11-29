@@ -11,6 +11,7 @@ use Give\Donors\Models\Donor;
 use Give\Helpers\Form\Utils as FormUtils;
 use PaymosGivewpVendor\Paymos\Client;
 use PaymosGivewpVendor\Paymos\ClientConfig;
+use PaymosGivewpVendor\Paymos\Exception\ApiException;
 use PaymosGivewpVendor\Paymos\Http\WordPressTransport;
 use PaymosGivewpVendor\Paymos\IdempotencyKey;
 use PaymosGivewpVendor\Paymos\Plugin\AmountGuard;
@@ -273,16 +274,19 @@ final class Checkout
     }
 
     /** This is also the immutable native snapshot that settlement must re-check. */
-    public static function matchesDonation(array $row, Donation $donation): bool
+    public static function matchesDonation(array $row, Donation $donation, bool $requireLiveForm = true): bool
     {
         $snapshot = Money::fromDonation($donation);
+        $formId = (int) $row['form_id'];
+        $formVersionMatches = (!$requireLiveForm && function_exists('get_post') && get_post($formId) === null)
+            || self::formVersion($formId) === (int) $row['form_version'];
 
         return (int) $donation->id === (int) $row['donation_id']
             && $donation->type->isSingle()
             && $donation->gatewayId === Gateway::id()
-            && (int) $donation->formId === (int) $row['form_id']
+            && (int) $donation->formId === $formId
             && (int) $donation->donorId === (int) $row['donor_id']
-            && self::formVersion((int) $row['form_id']) === (int) $row['form_version']
+            && $formVersionMatches
             && $snapshot['native_mode'] === $row['native_mode']
             && Money::environment($snapshot['native_mode']) === $row['environment']
             && $snapshot['currency'] === $row['currency']
@@ -341,12 +345,26 @@ final class Checkout
                 $connectionLock->assertOwned();
                 AttemptStore::markCreating($row, $donationLock);
                 $row['status'] = 'creating';
-                $invoice = $client->invoices()->create([
-                    'project_id' => $row['project_id'],
-                    'amount' => $row['amount'],
-                    'currency' => $row['currency'],
-                    'external_order_id' => $row['external_order_id'],
-                ]);
+                try {
+                    $invoice = $client->invoices()->create([
+                        'project_id' => $row['project_id'],
+                        'amount' => $row['amount'],
+                        'currency' => $row['currency'],
+                        'external_order_id' => $row['external_order_id'],
+                    ]);
+                } catch (ApiException $error) {
+                    if ($row['invoice_id'] === null
+                        && in_array($error->statusCode(), [400, 401, 403, 404, 422], true)
+                        && $error->errorCode() !== 'idempotency_conflict') {
+                        $connectionLock->assertOwned();
+                        $changes = ['status' => 'cancelled'];
+                        if (Install::settlementReady()) {
+                            $changes['reconcile_after'] = null;
+                        }
+                        AttemptStore::update($row, $changes, $donationLock);
+                    }
+                    throw $error;
+                }
 
                 $connectionLock->assertOwned();
                 if (!self::invoiceMatches($row, $invoice)) {
@@ -721,9 +739,9 @@ final class Checkout
         }
         $decimal = give_get_price_decimal_separator($currency);
         $thousands = give_get_price_thousand_separator($currency);
-        if (!is_string($decimal) || !is_string($thousands) || $decimal === '' || $decimal === $thousands
+        if (!is_string($decimal) || !is_string($thousands) || ($decimal === '' && $thousands === '') || $decimal === $thousands
             || preg_match('/[0-9A-Za-z+\-]/u', $decimal . $thousands) !== 0
-            || ($thousands !== '' && (strpos($decimal, $thousands) !== false || strpos($thousands, $decimal) !== false))) {
+            || ($decimal !== '' && $thousands !== '' && (strpos($decimal, $thousands) !== false || strpos($thousands, $decimal) !== false))) {
             return false;
         }
         $integer = '[0-9]+';
@@ -734,12 +752,16 @@ final class Checkout
                 : '[1-9][0-9]{0,2}(?:' . $group . '[0-9]{3})+';
             $integer = '(?:' . $integer . '|' . $grouped . ')';
         }
-        if (preg_match('~\A' . $integer . '(?:' . preg_quote($decimal, '~') . '[0-9]+)?\z~u', $value) !== 1) {
+        $fraction = $decimal === '' ? '' : '(?:' . preg_quote($decimal, '~') . '[0-9]+)?';
+        if (preg_match('~\A' . $integer . $fraction . '\z~u', $value) !== 1) {
             return false;
         }
         $normalized = $thousands === '' ? $value : str_replace($thousands, '', $value);
+        if ($decimal !== '') {
+            $normalized = str_replace($decimal, '.', $normalized);
+        }
 
-        return AmountGuard::amountsEqual(str_replace($decimal, '.', $normalized), $expected);
+        return AmountGuard::amountsEqual($normalized, $expected);
     }
 
     private static function receiptText($value): bool

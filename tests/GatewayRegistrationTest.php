@@ -34,9 +34,49 @@ if ($argv[3] === 'other-first') {
 
 require dirname(__DIR__) . '/paymos-givewp.php';
 
-// WordPress triggers shutdown even when GiveWP is inactive or upgrading;
-// Settlement::releaseNativeWrites() must not eagerly resolve GiveWP classes.
+function did_action(string $tag): int
+{
+    return $GLOBALS['givewpTestDidAction'][$tag] ?? 0;
+}
+
+function get_option(string $name, $default = false)
+{
+    return $GLOBALS['givewpTestOptions'][$name] ?? $default;
+}
+
+// WordPress triggers shutdown and metadata filters even when GiveWP is inactive or upgrading;
+// Settlement::releaseNativeWrites() and Settlement::guardFinancialMeta() must not eagerly resolve GiveWP classes.
+$GLOBALS['givewpTestOptions'] = [
+    'paymos_givewp_schema' => '1',
+    'paymos_givewp_settlement_schema' => '1',
+];
 do_action('shutdown');
+givewpTestCheck(
+    apply_filters('update_donation_metadata', null, 51, '_give_payment_donor_id') === null
+    && apply_filters('add_payment_metadata', null, 51, '_give_payment_total') === null
+    && apply_filters('delete_donation_metadata', null, 51, '_give_payment_gateway') === null,
+    'Settlement::guardFinancialMeta() failed or altered metadata while GiveWP was inactive.'
+);
+
+// Fix 3: cron_schedules must tolerate non-array input and defer translation until init.
+$GLOBALS['givewpTestDidAction'] = ['init' => 0];
+$GLOBALS['givewpTestTranslations'] = [];
+$beforeInit = apply_filters('cron_schedules', null);
+givewpTestCheck(
+    is_array($beforeInit)
+    && ($beforeInit['paymos_givewp_5min'] ?? null) === ['interval' => 300, 'display' => 'Paymos every five minutes']
+    && $GLOBALS['givewpTestTranslations'] === [],
+    'Reconciler::interval() translated cron display label before init or failed on non-array input.'
+);
+$GLOBALS['givewpTestDidAction']['init'] = 1;
+$afterInit = apply_filters('cron_schedules', ['hourly' => ['interval' => 3600, 'display' => 'Hourly']]);
+givewpTestCheck(
+    ($afterInit['paymos_givewp_5min'] ?? null) === ['interval' => 300, 'display' => 'Paymos every five minutes']
+    && ($afterInit['hourly']['interval'] ?? null) === 3600
+    && in_array(['Paymos every five minutes', 'paymos-stablecoin-donations'], $GLOBALS['givewpTestTranslations'], true),
+    'Reconciler::interval() did not translate cron display label after init.'
+);
+$GLOBALS['givewpTestOptions'] = [];
 
 givewpTestNativeSource($argv[1]);
 

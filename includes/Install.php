@@ -197,7 +197,7 @@ final class Install
 
         $offset = 0;
         do {
-            $sites = get_sites(['fields' => 'ids', 'number' => 100, 'offset' => $offset]);
+            $sites = get_sites(['fields' => 'ids', 'number' => 100, 'offset' => $offset, 'network_id' => null]);
             foreach ($sites as $site) {
                 switch_to_blog((int) $site);
                 try {
@@ -237,6 +237,31 @@ final class Install
         if ($refunds !== null) {
             RefundIntentStore::uninstall();
             delete_option(self::REFUND_OPTION);
+        }
+
+        if ($schema !== null) {
+            self::dropIfEmpty(AttemptStore::table());
+        }
+        if ($settlement !== null) {
+            self::dropIfEmpty(EventStore::projectionsTable());
+        }
+        if ($refunds !== null) {
+            self::dropIfEmpty(RefundIntentStore::table());
+        }
+    }
+
+    private static function dropIfEmpty(string $table): void
+    {
+        global $wpdb;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Verify the table exists before checking for retained financial records.
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table))) !== $table) {
+            return;
+        }
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Retain tables that still hold unresolved financial provenance after uninstall.
+        $count = $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM %i', $table));
+        if ($wpdb->last_error === '' && is_numeric($count) && (int) $count === 0) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange -- Drop empty plugin table on uninstall.
+            $wpdb->query($wpdb->prepare('DROP TABLE IF EXISTS %i', $table));
         }
     }
 }

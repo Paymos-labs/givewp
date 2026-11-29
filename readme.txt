@@ -4,7 +4,7 @@ Tags: givewp, donations, stablecoins, payments, usdc
 Requires at least: 6.9
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.3.0
+Stable tag: 1.3.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -50,6 +50,11 @@ Disabling the gateway stops new Paymos donations and preserves the credentials n
 Contact [support@paymos.io](mailto:support@paymos.io) for help with Paymos checkout, connection, or refunds.
 
 == Changelog ==
+
+= 1.3.1 =
+* fix(wordpress): harden WooCommerce 11.3, EDD 3.7.3, GiveWP 4.20, and PHP SDK for WP 7.2 and PHP 8.6
+* chore: bundle Paymos PHP SDK v1.13.1
+* chore: rebuild canonical CMS package
 
 = 1.3.0 =
 * feat(wordpress): prepare WooCommerce, EDD, and GiveWP plugins for WordPress 7.2 and PHP 8.6

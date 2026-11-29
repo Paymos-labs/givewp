@@ -7,6 +7,7 @@ namespace PaymosGivewp;
 use PaymosGivewpVendor\Paymos\Plugin\CredentialSet;
 use PaymosGivewpVendor\Paymos\Plugin\WordPressEncryptedOption;
 use PaymosGivewpVendor\Paymos\Plugin\WordPressOrderLock;
+use PaymosGivewpVendor\Paymos\Webhook\WebhookVerifier;
 
 defined('ABSPATH') || exit;
 
@@ -68,6 +69,46 @@ final class ConnectionStore
     public static function hasRetained(int $blog): bool
     {
         return self::load($blog)['generations'] !== [];
+    }
+
+    /** Verify a webhook signature against the site's active or retained webhook secrets. */
+    public static function verifyWebhook(
+        int $blog,
+        string $signature,
+        string $raw,
+        ?string $projectId = null,
+        ?string $environment = null
+    ): bool {
+        $state = self::load($blog);
+        $ordered = [];
+        if ($state['active'] !== null && isset($state['generations'][$state['active']])) {
+            $ordered[] = $state['generations'][$state['active']];
+        }
+        foreach ($state['generations'] as $generation => $entry) {
+            if ($generation !== $state['active']) {
+                $ordered[] = $entry;
+            }
+        }
+
+        $checked = [];
+        foreach ($ordered as $entry) {
+            $binding = $entry['binding'];
+            if (($projectId !== null && $binding['project_id'] !== $projectId)
+                || ($environment !== null && $binding['environment'] !== $environment)) {
+                continue;
+            }
+            $credentials = CredentialSet::normalizeEnvironment($binding['environment'], $entry['credentials']);
+            $secret = $credentials['webhook_secret'];
+            if (isset($checked[$secret])) {
+                continue;
+            }
+            $checked[$secret] = true;
+            if ((new WebhookVerifier($secret))->verify($signature, $raw)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

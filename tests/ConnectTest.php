@@ -5,9 +5,13 @@ declare(strict_types=1);
 use Give\DonationForms\Repositories\DonationFormRepository;
 use Give\Framework\PaymentGateways\PaymentGatewayRegister;
 use Give\PaymentGateways\Gateways\TestOffsiteGateway\TestOffsiteGateway;
+use PaymosGivewp\AttemptStore;
 use PaymosGivewp\ConnectionStore;
 use PaymosGivewp\ConnectController;
 use PaymosGivewp\DeviceState;
+use PaymosGivewp\EventStore;
+use PaymosGivewp\Install;
+use PaymosGivewp\RefundIntentStore;
 
 require_once __DIR__ . '/bootstrap.php';
 
@@ -66,17 +70,38 @@ final class WP_Error
 final class GivewpConnectDbFixture
 {
     public $prefix = 'wp_7_';
+    public $last_error = '';
     public $busy = false;
+    public $hasActiveUnresolved = false;
+    public $hasRetainedAttempt = false;
+    public $tableCounts = [];
+    public $droppedTables = [];
     private $owner = false;
+
+    public function esc_like(string $text): string
+    {
+        return $text;
+    }
 
     public function prepare(string $sql, ...$values): array
     {
         return [$sql, $values];
     }
 
-    public function get_var(array $query): string
+    public function query(array $query): int
     {
-        if (strpos($query[0], 'GET_LOCK(') !== false) {
+        [$sql, $values] = $query;
+        if (strpos($sql, 'DROP TABLE IF EXISTS %i') !== false) {
+            $this->droppedTables[] = $values[0];
+        }
+
+        return 0;
+    }
+
+    public function get_var(array $query)
+    {
+        [$sql, $values] = $query;
+        if (strpos($sql, 'GET_LOCK(') !== false) {
             if ($this->busy || $this->owner) {
                 return '0';
             }
@@ -84,10 +109,25 @@ final class GivewpConnectDbFixture
 
             return '71';
         }
-        if (strpos($query[0], 'RELEASE_LOCK(') !== false) {
+        if (strpos($sql, 'RELEASE_LOCK(') !== false) {
             $this->owner = false;
 
             return '1';
+        }
+        if (strpos($sql, 'IS_USED_LOCK(') !== false) {
+            return $this->owner ? '1' : '0';
+        }
+        if (strpos($sql, 'WHERE handle_hash IS NOT NULL AND (status =') !== false) {
+            return $this->hasActiveUnresolved ? '1' : null;
+        }
+        if (strpos($sql, 'SELECT COUNT(*) FROM %i WHERE state IN') !== false) {
+            return '0';
+        }
+        if (strpos($sql, 'SHOW TABLES LIKE %s') !== false) {
+            return array_key_exists($values[0], $this->tableCounts) ? $values[0] : null;
+        }
+        if ($sql === 'SELECT COUNT(*) FROM %i') {
+            return (string) ($this->tableCounts[$values[0]] ?? 0);
         }
 
         return $this->owner ? '1' : '0';
@@ -160,6 +200,38 @@ function update_option(string $name, $value, bool $autoload): bool
 function delete_option(string $name): void
 {
     unset($GLOBALS['givewpConnectOptions'][get_current_blog_id()][$name]);
+}
+
+function wp_clear_scheduled_hook(string $hook): void
+{
+    $GLOBALS['givewpConnectClearedHooks'][] = [get_current_blog_id(), $hook];
+}
+
+function is_multisite(): bool
+{
+    return $GLOBALS['givewpConnectMultisite'] ?? false;
+}
+
+function get_sites(array $args): array
+{
+    $GLOBALS['givewpConnectGetSitesArgs'][] = $args;
+    $all = $GLOBALS['givewpConnectSites'] ?? [];
+
+    return array_slice($all, (int) ($args['offset'] ?? 0), (int) ($args['number'] ?? 100));
+}
+
+function switch_to_blog(int $blogId): void
+{
+    $GLOBALS['givewpConnectBlogStack'][] = [$GLOBALS['givewpConnectActor']['site'], $GLOBALS['wpdb']->prefix];
+    $GLOBALS['givewpConnectActor']['site'] = $blogId;
+    $GLOBALS['wpdb']->prefix = 'wp_' . $blogId . '_';
+}
+
+function restore_current_blog(): void
+{
+    [$site, $prefix] = array_pop($GLOBALS['givewpConnectBlogStack']);
+    $GLOBALS['givewpConnectActor']['site'] = $site;
+    $GLOBALS['wpdb']->prefix = $prefix;
 }
 
 function admin_url(string $path): string
@@ -343,6 +415,80 @@ final class GivewpConnect
         givewpTestCheck(ConnectionStore::forAttempt($old)['api_secret'] === 'sk_test_original', 'Foreign-site checks modified the original blog.');
     }
 
+    public static function testRetainedResetAndMultisiteUninstall(): void
+    {
+        // Fix 5: ConnectionStore::reset() is blocked by active unresolved bindings, NOT by sanitized post-uninstall retained rows.
+        $GLOBALS['givewpConnectOptions'][self::SITE]['paymos_givewp_schema'] = '1';
+        $GLOBALS['givewpConnectOptions'][self::SITE]['paymos_givewp_settlement_schema'] = '1';
+        $GLOBALS['givewpConnectOptions'][self::SITE]['paymos_givewp_refund_schema'] = '1';
+        $GLOBALS['wpdb']->hasActiveUnresolved = true;
+        self::error(self::call('reset'), 409);
+        $GLOBALS['wpdb']->hasActiveUnresolved = false;
+        $GLOBALS['wpdb']->hasRetainedAttempt = true;
+        self::ok(self::call('reset'));
+        givewpTestCheck(!ConnectionStore::hasRetained(self::SITE), 'Reset did not clear retained credentials when only sanitized retained rows existed.');
+
+        // Fix 10: multisite Install::uninstall() passes network_id => null and drops only empty tables.
+        $GLOBALS['givewpConnectMultisite'] = true;
+        $GLOBALS['givewpConnectSites'] = [7, 12];
+        $GLOBALS['givewpConnectGetSitesArgs'] = [];
+        $GLOBALS['givewpConnectBlogStack'] = [];
+        $GLOBALS['givewpConnectOptions'][7] = [
+            'home' => self::SOURCE,
+            'paymos_givewp_schema' => '1',
+            'paymos_givewp_settlement_schema' => '1',
+            'paymos_givewp_refund_schema' => '1',
+            ConnectionStore::OPTION => 'encrypted',
+        ];
+        $GLOBALS['givewpConnectOptions'][12] = [
+            'home' => self::SOURCE,
+            'paymos_givewp_schema' => '1',
+            'paymos_givewp_settlement_schema' => '1',
+            'paymos_givewp_refund_schema' => '1',
+            ConnectionStore::OPTION => 'encrypted',
+        ];
+        $GLOBALS['wpdb']->droppedTables = [];
+        $GLOBALS['wpdb']->tableCounts = [
+            // Site 7: completely clean after purge -> drop attempts, projections, refunds (+ events always dropped).
+            'wp_7_paymos_givewp_attempts' => 0,
+            'wp_7_paymos_givewp_projections' => 0,
+            'wp_7_paymos_givewp_refunds' => 0,
+            // Site 12: retained financial rows in attempts and refunds; projections empty -> drop ONLY events & projections!
+            'wp_12_paymos_givewp_attempts' => 1,
+            'wp_12_paymos_givewp_projections' => 0,
+            'wp_12_paymos_givewp_refunds' => 2,
+        ];
+
+        Install::uninstall();
+
+        givewpTestCheck(
+            count($GLOBALS['givewpConnectGetSitesArgs']) === 1
+            && array_key_exists('network_id', $GLOBALS['givewpConnectGetSitesArgs'][0])
+            && $GLOBALS['givewpConnectGetSitesArgs'][0]['network_id'] === null,
+            'Install::uninstall() did not pass network_id => null to get_sites().'
+        );
+        $dropped = $GLOBALS['wpdb']->droppedTables;
+        foreach ([
+            'wp_7_paymos_givewp_events',
+            'wp_7_paymos_givewp_attempts',
+            'wp_7_paymos_givewp_projections',
+            'wp_7_paymos_givewp_refunds',
+            'wp_12_paymos_givewp_events',
+            'wp_12_paymos_givewp_projections',
+        ] as $expectedDrop) {
+            givewpTestCheck(in_array($expectedDrop, $dropped, true), 'Expected empty table to be dropped on uninstall: ' . $expectedDrop);
+        }
+        foreach (['wp_12_paymos_givewp_attempts', 'wp_12_paymos_givewp_refunds'] as $mustKeep) {
+            givewpTestCheck(!in_array($mustKeep, $dropped, true), 'Table with retained financial records was dropped on uninstall: ' . $mustKeep);
+        }
+        givewpTestCheck(
+            !isset($GLOBALS['givewpConnectOptions'][7][ConnectionStore::OPTION])
+            && !isset($GLOBALS['givewpConnectOptions'][12][ConnectionStore::OPTION]),
+            'Uninstall did not remove connection options on all network sites.'
+        );
+        echo "PASS Fix 5 & 10 retained reset handling and multisite/empty-table uninstall cleanup\n";
+    }
+
     private static function call(string $action, array $body = [], ?string $nonce = null)
     {
         $route = $GLOBALS['givewpConnectRoutes']['/' . ConnectController::REST_NAMESPACE . '/connect/' . $action];
@@ -460,5 +606,6 @@ givewpTestCheck(
 
 $old = GivewpConnect::testBoundSandboxGeneration();
 GivewpConnect::testRejectUnauthorizedAndRetainGeneration($old);
+GivewpConnect::testRetainedResetAndMultisiteUninstall();
 givewpTestCheck($GLOBALS['givewpConnectReplies'] === [], 'Connect did not consume all expected SDK responses.');
 echo "GiveWP Connect passed scoped REST, HTTPS source, browser, expiry, backoff, mode, generation and secret redaction checks.\n";

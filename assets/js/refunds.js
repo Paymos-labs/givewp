@@ -63,9 +63,17 @@
             headers: { 'Content-Type': 'application/json', 'X-WP-Nonce': config.nonce },
             body: JSON.stringify({ blog_id: config.blogId, ...fields }),
         });
-        const data = await response.json();
+        let data = null;
+        try {
+            data = await response.json();
+        } catch {
+            data = null;
+        }
         if (!response.ok) {
-            throw new Error(typeof data.message === 'string' ? data.message : config.unavailable);
+            throw new Error(data && typeof data.message === 'string' ? data.message : config.unavailable);
+        }
+        if (!data || typeof data !== 'object') {
+            throw new Error(config.unavailable);
         }
 
         return data;

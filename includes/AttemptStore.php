@@ -46,7 +46,14 @@ final class AttemptStore
 
     public static function byDonation(int $donationId): ?array
     {
-        return self::by('donation_id', $donationId);
+        global $wpdb;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read authoritative active payment binding, ignoring sanitized post-uninstall retained references.
+        $row = $wpdb->get_row($wpdb->prepare(
+            'SELECT * FROM %i WHERE donation_id = %d AND handle_hash IS NOT NULL',
+            self::table(), $donationId
+        ), ARRAY_A);
+
+        return self::row($row);
     }
 
     public static function hasBoundDonor(int $donorId): bool
@@ -122,8 +129,8 @@ final class AttemptStore
 
         global $wpdb;
         $unresolved = self::unresolvedPaymentCondition();
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter -- The shared predicate only contains fixed statuses and fixed review reasons. Prepared intents also protect their binding.
-        $id = $wpdb->get_var($wpdb->prepare("SELECT id FROM %i WHERE status = 'prepared' OR $unresolved LIMIT 1", self::table()));
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter -- The shared predicate only contains fixed statuses and fixed review reasons. Prepared intents also protect their binding; sanitized post-uninstall retained rows do not.
+        $id = $wpdb->get_var($wpdb->prepare("SELECT id FROM %i WHERE handle_hash IS NOT NULL AND (status = 'prepared' OR $unresolved) LIMIT 1", self::table()));
 
         return $id !== null || $wpdb->last_error !== '';
     }

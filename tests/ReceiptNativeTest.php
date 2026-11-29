@@ -287,7 +287,9 @@ function receiptHttp(array $context, string $contextPath): array
         $body = curl_exec($curl);
         $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
         $errno = curl_errno($curl);
-        curl_close($curl);
+        if (\PHP_VERSION_ID < 80000) {
+            curl_close($curl);
+        }
         receiptCheck(is_string($body) && $errno === 0, 'Native HTTPS request failed; no automatic retry.');
         $records[] = ['stage' => $stage, 'phase' => 'response', 'status' => $status, 'bytes' => strlen($body), 'bodySha256' => hash('sha256', $body), 'at' => gmdate('c')];
         $save();
