@@ -4,7 +4,7 @@ Tags: givewp, donations, stablecoins, payments, usdc
 Requires at least: 6.9
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.3.4
+Stable tag: 1.3.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -51,6 +51,9 @@ Contact [support@paymos.io](mailto:support@paymos.io) for help with Paymos check
 
 == Changelog ==
 
+= 1.3.5 =
+* chore: bundle Paymos PHP SDK v1.13.4
+
 = 1.3.4 =
 * chore: bundle Paymos PHP SDK v1.13.3
 * chore: rebuild canonical CMS package
@@ -88,9 +91,4 @@ Contact [support@paymos.io](mailto:support@paymos.io) for help with Paymos check
 
 = 1.0.1 =
 * Trusted server-confirmed final `paid` settlement status, preserved 24-decimal NEAR amount formatting, and expanded tolerance refund reconciliation coverage.
-
-= 1.0.0 =
-* Added Paymos hosted checkout for one-time donations in GiveWP Visual and legacy forms.
-* Added signed invoice verification, recovery of interrupted checkout, and native GiveWP receipts.
-* Added full and overpayment refund requests and reconciliation for authorized GiveWP staff.
 
