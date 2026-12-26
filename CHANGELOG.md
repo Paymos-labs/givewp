@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.3.6] - 2026-12-26
+
+- fix(givewp): allow a full refund of a donation accepted slightly below its total
+
+- Allowed a full refund of a donation Paymos completed inside its underpayment tolerance (for example 9.95 of 10): the received amount is returned. Donations an earlier version kept back with `refund_amount_unavailable` can be refunded again. The overpayment refund stays hidden for such a donation, because it has no excess.
+
 ## [1.3.5] - 2026-12-26
 
 - chore: bundle Paymos PHP SDK v1.13.4

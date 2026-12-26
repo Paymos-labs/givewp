@@ -154,8 +154,9 @@ final class RefundAdmin
                 throw new \UnexpectedValueException('Paymos refund scope is inconsistent.');
             }
             $state = $intent['state'] ?? 'none';
-            // Paymos refuses a mode with nothing to refund for this payment, so it is not offered again.
-            $refused = ($intent['review_reason'] ?? null) === 'refund_amount_unavailable';
+            // A payment without an excess never gains one, so that mode is not offered again. A full refund stays
+            // available: earlier versions saved the same reason for donations paid within the underpayment tolerance.
+            $refused = $mode === 'overpayment' && ($intent['review_reason'] ?? null) === 'refund_amount_unavailable';
             $modes[$mode] = [
                 'state' => $state,
                 'reference' => $intent['withdrawal_id'] ?? null,

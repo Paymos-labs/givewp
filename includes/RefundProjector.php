@@ -438,11 +438,6 @@ final class RefundProjector
     private static function availableAmount(array $payment, array $history, array $intent): array
     {
         $amount = self::decimal($payment['paid']);
-        // Paymos refunds only an invoice whose received amount covers the expected one. A donation it
-        // completed inside its underpayment tolerance cannot be refunded in either mode.
-        if (self::difference($amount, self::decimal($payment['expected'])) === null) {
-            return ['reason' => 'refund_amount_unavailable'];
-        }
         $recipientHash = null;
         foreach ($history as $refund) {
             $hash = self::recipientHash($refund);

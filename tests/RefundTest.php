@@ -209,19 +209,37 @@ final class GivewpRefund
 
     public static function testFinalPaidWithinServerTolerance(): void
     {
-        // The server finalised 9.95 of 10 as paid, so the donation completed. Paymos refunds only an invoice
-        // whose received amount covers the expected one, so it refuses both modes for this donation.
-        foreach (['full', 'overpayment'] as $mode) {
-            RefundFixture::reset('9.95', '10', 'paid');
-            RefundFixture::$invoice['payment']['remaining'] = '0.05';
-            $response = RefundFixture::call('request', $mode);
-            self::check(self::state($response, $mode) === 'reserved'
-                && RefundIntentStore::byAttempt(1, $mode)['review_reason'] === 'refund_amount_unavailable'
-                && RefundFixture::$posts === [], 'A refund the server always refuses was sent for a tolerance payment: ' . $mode);
-            self::check($response->data['modes'][$mode]['can_request'] === false
-                && RefundFixture::call('status')->data['modes'][$mode]['can_request'] === false,
-                'A refund the server always refuses was offered again: ' . $mode);
-        }
+        // The server finalised 9.95 of 10 as paid, so the donation completed. A full refund returns the received 9.95.
+        RefundFixture::reset('9.95', '10', 'paid');
+        RefundFixture::$invoice['payment']['remaining'] = '0.05';
+        self::check(self::state(RefundFixture::call('request'), 'full') === 'pending'
+            && RefundIntentStore::byAttempt(1, 'full')['expected_amount'] === '9.95' && count(RefundFixture::$posts) === 1,
+            'A full refund of a tolerance payment was not sent for the received amount.');
+        RefundFixture::terminal('full', 'completed');
+        self::check(self::state(RefundFixture::call('poll'), 'full') === 'completed'
+            && Donation::find(51)->status->isRefunded(), 'A completed refund of a tolerance payment was not recorded.');
+
+        // There is no excess to return, so that mode is neither sent nor offered again.
+        RefundFixture::reset('9.95', '10', 'paid');
+        RefundFixture::$invoice['payment']['remaining'] = '0.05';
+        $response = RefundFixture::call('request', 'overpayment');
+        self::check(self::state($response, 'overpayment') === 'reserved'
+            && RefundIntentStore::byAttempt(1, 'overpayment')['review_reason'] === 'refund_amount_unavailable'
+            && RefundFixture::$posts === [], 'An overpayment refund was sent for a tolerance payment.');
+        self::check($response->data['modes']['overpayment']['can_request'] === false
+            && RefundFixture::call('status')->data['modes']['overpayment']['can_request'] === false,
+            'An overpayment refund was offered again for a tolerance payment.');
+
+        // An earlier version kept the full refund of such a donation back with this reason. It can be requested now.
+        RefundFixture::reset('9.95', '10', 'paid');
+        RefundFixture::$invoice['status'] = 'underpaid';
+        RefundFixture::call('request');
+        $intent = RefundIntentStore::byAttempt(1, 'full');
+        $GLOBALS['wpdb']->refunds[$intent['id']]['review_reason'] = 'refund_amount_unavailable';
+        RefundFixture::$invoice['status'] = 'paid';
+        self::check(RefundFixture::call('status')->data['modes']['full']['can_request'] === true
+            && self::state(RefundFixture::call('request'), 'full') === 'pending' && count(RefundFixture::$posts) === 1,
+            'A full refund an earlier version kept back is still blocked.');
 
         foreach (['late' => ['paid_late_at' => time()], 'underpaid' => ['status' => 'underpaid']] as $case => $change) {
             RefundFixture::reset('9.95', '10', 'paid');
@@ -231,7 +249,7 @@ final class GivewpRefund
                 && RefundFixture::$posts === [], 'A refund was sent for unsettled evidence: ' . $case);
         }
 
-        echo "PASS final paid inside the server tolerance offers no refund in either mode; no late or underpaid refund\n";
+        echo "PASS final paid inside the server tolerance refunds the received amount; no excess, late or underpaid refund\n";
     }
 
     public static function testAcceptedRefundRereadAfterTemporaryDenial(): void
