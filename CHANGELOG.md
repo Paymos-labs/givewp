@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.3.7] - 2026-12-27
+
+- chore: bundle Paymos PHP SDK v1.14.0
+
 ## [1.3.6] - 2026-12-26
 
 - fix(givewp): allow a full refund of a donation accepted slightly below its total

@@ -4,7 +4,7 @@ Tags: givewp, donations, stablecoins, payments, usdc
 Requires at least: 6.9
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.3.6
+Stable tag: 1.3.7
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -51,6 +51,9 @@ Contact [support@paymos.io](mailto:support@paymos.io) for help with Paymos check
 
 == Changelog ==
 
+= 1.3.7 =
+* chore: bundle Paymos PHP SDK v1.14.0
+
 = 1.3.6 =
 * fix(givewp): allow a full refund of a donation accepted slightly below its total
 
@@ -87,10 +90,5 @@ Contact [support@paymos.io](mailto:support@paymos.io) for help with Paymos check
 * Stopped offering and sending refunds for a donation Paymos completed inside its underpayment tolerance (for example 9.95 of 10). Paymos refuses both refund modes for such a payment, so the request ended as Failed; the plugin now keeps it waiting with `refund_amount_unavailable` without a request and hides the refund button for that mode.
 
 = 1.1.1 =
-* chore: rebuild canonical CMS package
-
-= 1.1.0 =
-* feat(release): automate Odoo 20.0 and GiveWP releases across all 21 ecosystem mirrors
-* chore: bundle Paymos PHP SDK v1.11.1
 * chore: rebuild canonical CMS package
 

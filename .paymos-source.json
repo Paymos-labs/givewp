@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/givewp-paymos",
-  "source_commit": "c2d9afa31c415d45b73d3f7d278434c98502963e",
-  "version": "1.3.6"
+  "source_commit": "f454d1c5d347c2aaf4211ea63adaf87b601201b5",
+  "version": "1.3.7"
 }
