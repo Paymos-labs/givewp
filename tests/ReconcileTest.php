@@ -44,29 +44,87 @@ final class GivewpReconcile
         echo "PASS interrupted native commit and note boundaries without repeated status or receipt effects\n";
     }
 
-    public static function testMissedWebhookUsesOriginalGeneration(): void
+    public static function testDisabledConnectionBlocksSettlement(): void
     {
-        $original = GivewpSettlementFixture::reset(33, true);
+        foreach ([true, false] as $ambiguous) {
+            $original = GivewpSettlementFixture::reset(33, $ambiguous, 'sandbox');
+            $siteLock = ConnectionStore::lock(7);
+            self::check($siteLock->acquire(), 'The fixture connection mutex is unavailable.');
+            try {
+                ConnectionStore::disable(7, $siteLock);
+            } finally {
+                $siteLock->release();
+            }
+
+            $run = Reconciler::run(1);
+            $row = AttemptStore::byId(1);
+            self::check($run === ['checked' => 1, 'busy' => 0, 'errors' => 0], 'Reconciler must process due attempt into review after disable.');
+            self::check($row['status'] !== 'verified_paid' && $row['generation'] === $original['generation'],
+                'Disabled connection must never settle historical attempt.');
+            self::check($row['review_reason'] === 'environment_mismatch' && $row['reconcile_after'] === null,
+                'Disabled connection must flag review_reason=environment_mismatch and clear reconcile_after.');
+            self::check(Donation::find(51)->status->isPending() && EventStore::projection(1, 'paid') === null,
+                'Disabled connection must leave donation pending with no paid projection.');
+            self::check(GivewpSettlementFixture::$writes === 0 && GivewpSettlementFixture::$notes === []
+                && GivewpSettlementFixture::$requests === [],
+                'Disabled connection must make zero native writes and zero API reads for payment settlement.');
+            self::check(Reconciler::run(1)['checked'] === 0, 'Flagged attempt must not remain scheduled for reconciliation.');
+        }
+
+        echo "PASS disabled connection blocks reconciler settlement into review(environment_mismatch)\n";
+    }
+
+    public static function testEnvironmentSwitchBlocksSettlement(): void
+    {
+        // Sandbox open attempt after switching active connection to Live.
+        GivewpSettlementFixture::reset(33, false, 'sandbox');
         $siteLock = ConnectionStore::lock(7);
         self::check($siteLock->acquire(), 'The fixture connection mutex is unavailable.');
         try {
-            ConnectionStore::disable(7, $siteLock);
+            ConnectionStore::connect(7, 'https://example.invalid/shop', 'live', ['live' => [
+                'api_key' => 'pk_live_fixture', 'api_secret' => 'sk_live_fixture', 'project_id' => 'prj_fixture',
+                'webhook_secret' => 'whsec_live_active',
+            ]], $siteLock);
         } finally {
             $siteLock->release();
         }
 
         $run = Reconciler::run(1);
         $row = AttemptStore::byId(1);
-        self::check($run['checked'] === 1 && $run['errors'] === 0, 'The missed callback was not reconciled.');
-        self::check($row['status'] === 'verified_paid' && $row['invoice_id'] === 'inv_fixture'
-            && $row['generation'] === $original['generation'], 'The ambiguous invoice was not resolved with the original connection.');
-        self::check(GivewpSettlementFixture::$requests === [
-            '/v1/invoices?external_order_id=givewp_fixture&limit=2&project_id=prj_fixture',
-            '/v1/invoices/inv_fixture',
-            '/v1/refunds?invoice_id=inv_fixture&limit=20',
-        ], 'Missed delivery did not use only exact read-only recovery.');
-        self::check(GivewpSettlementFixture::$writes === 1 && count(GivewpSettlementFixture::$notes) === 1, 'Missed delivery produced the wrong native effect count.');
-        echo "PASS bounded missed delivery recovery after disable using only the original scoped API reads\n";
+        self::check($run === ['checked' => 1, 'busy' => 0, 'errors' => 0], 'Reconciler must inspect due sandbox attempt.');
+        self::check($row['status'] !== 'verified_paid' && $row['review_reason'] === 'environment_mismatch'
+            && $row['reconcile_after'] === null,
+            'Sandbox attempt reconciled in live mode must route to review(environment_mismatch) with reconcile_after=null.');
+        self::check(Donation::find(51)->status->isPending() && EventStore::projection(1, 'paid') === null
+            && GivewpSettlementFixture::$writes === 0 && GivewpSettlementFixture::$notes === []
+            && GivewpSettlementFixture::$requests === [],
+            'Sandbox attempt reconciled in live mode must not complete donation or query Paymos.');
+
+        // Live open attempt after switching active connection to Sandbox.
+        GivewpSettlementFixture::reset(33, false, 'live');
+        $siteLock = ConnectionStore::lock(7);
+        self::check($siteLock->acquire(), 'The fixture connection mutex is unavailable.');
+        try {
+            ConnectionStore::connect(7, 'https://example.invalid/shop', 'sandbox', ['sandbox' => [
+                'api_key' => 'pk_test_fixture', 'api_secret' => 'sk_test_fixture', 'project_id' => 'prj_fixture',
+                'webhook_secret' => 'whsec_sandbox_active',
+            ]], $siteLock);
+        } finally {
+            $siteLock->release();
+        }
+
+        $runLive = Reconciler::run(1);
+        $rowLive = AttemptStore::byId(1);
+        self::check($runLive === ['checked' => 1, 'busy' => 0, 'errors' => 0], 'Reconciler must inspect due live attempt.');
+        self::check($rowLive['status'] !== 'verified_paid' && $rowLive['review_reason'] === 'environment_mismatch'
+            && $rowLive['reconcile_after'] === null,
+            'Live attempt reconciled in sandbox mode must route to review(environment_mismatch) without completing.');
+        self::check(Donation::find(51)->status->isPending() && EventStore::projection(1, 'paid') === null
+            && GivewpSettlementFixture::$writes === 0 && GivewpSettlementFixture::$notes === []
+            && GivewpSettlementFixture::$requests === [],
+            'Live attempt reconciled in sandbox mode must not complete donation.');
+
+        echo "PASS reconciler blocks settlement after switching between sandbox and live environments\n";
     }
 
     public static function testMissedTerminalPaymentNeedsReview(): void
@@ -199,7 +257,8 @@ final class GivewpReconcile
 
 loadGivewpSettlementFixture($argv);
 GivewpReconcile::testCrashWindows();
-GivewpReconcile::testMissedWebhookUsesOriginalGeneration();
+GivewpReconcile::testDisabledConnectionBlocksSettlement();
+GivewpReconcile::testEnvironmentSwitchBlocksSettlement();
 GivewpReconcile::testMissedTerminalPaymentNeedsReview();
 GivewpReconcile::testFinalPaidTrustsServerTolerance();
 GivewpReconcile::testUnsettledPaidEvidenceStaysPending();

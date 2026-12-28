@@ -14,6 +14,7 @@ use PaymosGivewpVendor\Paymos\Client;
 use PaymosGivewpVendor\Paymos\ClientConfig;
 use PaymosGivewpVendor\Paymos\Http\WordPressTransport;
 use PaymosGivewpVendor\Paymos\Plugin\AmountGuard;
+use PaymosGivewpVendor\Paymos\Plugin\EnvironmentGuard;
 use PaymosGivewpVendor\Paymos\Plugin\InvoiceReverseVerifier;
 use PaymosGivewpVendor\Paymos\Plugin\WordPressOrderLock;
 use PaymosGivewpVendor\Paymos\Webhook\WebhookEvent;
@@ -61,6 +62,12 @@ final class Settlement
             self::stopReconciliation($attempt['id'], $lock);
 
             return 'paid';
+        }
+
+        $active = ConnectionStore::active($attempt['site']);
+        $activeEnv = $active !== null ? ($active['environment'] ?? null) : null;
+        if (!EnvironmentGuard::isSettlementAllowed($attempt['environment'] ?? '', $activeEnv)) {
+            return self::review($attempt, 'environment_mismatch', $lock, false);
         }
 
         $keys = ConnectionStore::forAttempt($attempt);
@@ -119,6 +126,13 @@ final class Settlement
         $attempt = self::reload($attempt['id']);
         if (!in_array($target, ['paid', 'refunded'], true) || $attempt['invoice_id'] === null) {
             throw new \UnexpectedValueException('Unsupported Paymos projection.');
+        }
+        if ($target === 'paid') {
+            $active = ConnectionStore::active($attempt['site']);
+            $activeEnv = $active !== null ? ($active['environment'] ?? null) : null;
+            if (!EnvironmentGuard::isSettlementAllowed($attempt['environment'] ?? '', $activeEnv)) {
+                return self::review($attempt, 'environment_mismatch', $lock, false);
+            }
         }
         foreach (self::proofBinding($attempt) as $field => $value) {
             if (($proof[$field] ?? null) !== $value) {

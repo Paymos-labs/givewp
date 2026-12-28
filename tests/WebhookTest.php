@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Give\Donations\Models\Donation;
 use Give\Donations\Models\DonationNote;
 use Give\Donations\ValueObjects\DonationMetaKeys;
+use Give\Donations\ValueObjects\DonationMode;
 use Give\Donations\ValueObjects\DonationStatus;
 use Give\Donations\ValueObjects\DonationType;
 use Give\Framework\Support\ValueObjects\Money;
@@ -452,6 +453,83 @@ final class GivewpWebhook
         echo "PASS Fix 7 deleted V3 form still allows historical settlement and harmless edits while locking financials\n";
     }
 
+    public static function testCrossEnvironmentAndDisconnectedWebhooksBlocked(): void
+    {
+        // Case 1: Sandbox attempt, merchant switches connection to Live -> sandbox paid webhook blocked -> review(environment_mismatch).
+        GivewpSettlementFixture::reset(33, false, 'sandbox');
+        $lock = ConnectionStore::lock(7);
+        self::check($lock->acquire(), 'Fixture connection mutex unavailable.');
+        try {
+            ConnectionStore::connect(7, 'https://example.invalid/shop', 'live', ['live' => [
+                'api_key' => 'pk_live_fixture', 'api_secret' => 'sk_live_fixture', 'project_id' => 'prj_fixture',
+                'webhook_secret' => 'whsec_live_active',
+            ]], $lock);
+        } finally {
+            $lock->release();
+        }
+
+        $resSwitch = GivewpSettlementFixture::deliver(GivewpSettlementFixture::event(), 'whsec_original');
+        $rowSwitch = AttemptStore::byId(1);
+        self::check($resSwitch->get_status() === 200 && $resSwitch->data['result'] === 'environment_mismatch',
+            'Sandbox paid webhook after switching to live must return 200 environment_mismatch.');
+        self::check($rowSwitch['status'] !== 'verified_paid' && $rowSwitch['review_reason'] === 'environment_mismatch'
+            && $rowSwitch['reconcile_after'] === null,
+            'Sandbox-in-live webhook must mark attempt review_reason=environment_mismatch and stop reconciliation.');
+        self::check(GivewpSettlementFixture::$writes === 0 && GivewpSettlementFixture::$notes === []
+            && GivewpSettlementFixture::$requests === [],
+            'Sandbox-in-live webhook must not project payment, write notes, or contact API.');
+        self::assertPending();
+
+        // Case 2: Open attempt, merchant disables connection (ConnectionStore::disable) -> paid webhook blocked.
+        GivewpSettlementFixture::reset(33, false, 'sandbox');
+        $lock = ConnectionStore::lock(7);
+        self::check($lock->acquire(), 'Fixture connection mutex unavailable.');
+        try {
+            ConnectionStore::disable(7, $lock);
+        } finally {
+            $lock->release();
+        }
+
+        $resDisabled = GivewpSettlementFixture::deliver(GivewpSettlementFixture::event(), 'whsec_original');
+        $rowDisabled = AttemptStore::byId(1);
+        self::check($resDisabled->get_status() === 200 && $resDisabled->data['result'] === 'environment_mismatch',
+            'Paid webhook while disconnected must return 200 environment_mismatch.');
+        self::check($rowDisabled['status'] !== 'verified_paid' && $rowDisabled['review_reason'] === 'environment_mismatch'
+            && $rowDisabled['reconcile_after'] === null,
+            'Disconnected webhook must mark attempt review_reason=environment_mismatch without completing donation.');
+        self::check(GivewpSettlementFixture::$writes === 0 && GivewpSettlementFixture::$notes === []
+            && GivewpSettlementFixture::$requests === [],
+            'Disconnected webhook must perform zero native writes.');
+        self::assertPending();
+
+        // Case 3: Live attempt, merchant switches connection to Sandbox -> live paid webhook held in review.
+        GivewpSettlementFixture::reset(33, false, 'live');
+        $lock = ConnectionStore::lock(7);
+        self::check($lock->acquire(), 'Fixture connection mutex unavailable.');
+        try {
+            ConnectionStore::connect(7, 'https://example.invalid/shop', 'sandbox', ['sandbox' => [
+                'api_key' => 'pk_test_fixture', 'api_secret' => 'sk_test_fixture', 'project_id' => 'prj_fixture',
+                'webhook_secret' => 'whsec_sandbox_active',
+            ]], $lock);
+        } finally {
+            $lock->release();
+        }
+
+        $resLiveInSbx = GivewpSettlementFixture::deliver(GivewpSettlementFixture::event(), 'whsec_live_original');
+        $rowLiveInSbx = AttemptStore::byId(1);
+        self::check($resLiveInSbx->get_status() === 200 && $resLiveInSbx->data['result'] === 'environment_mismatch',
+            'Live paid webhook while active connection is sandbox must return 200 environment_mismatch.');
+        self::check($rowLiveInSbx['status'] !== 'verified_paid' && $rowLiveInSbx['review_reason'] === 'environment_mismatch'
+            && $rowLiveInSbx['reconcile_after'] === null,
+            'Live-in-sandbox webhook must flag environment_mismatch without auto-completing donation.');
+        self::check(GivewpSettlementFixture::$writes === 0 && GivewpSettlementFixture::$notes === []
+            && GivewpSettlementFixture::$requests === [],
+            'Live-in-sandbox webhook must not mutate native donation.');
+        self::assertPending();
+
+        echo "PASS cross-environment and disconnected webhooks fail closed into review(environment_mismatch)\n";
+    }
+
     private static function denied(callable $operation): void
     {
         try {
@@ -491,8 +569,9 @@ final class GivewpSettlementFixture
     public static $listFail = false;
     private const SOURCE = 'https://example.invalid/shop';
 
-    public static function reset(int $form = 22, bool $ambiguous = false): array
+    public static function reset(int $form = 22, bool $ambiguous = false, string $environment = 'sandbox'): array
     {
+        $isSandbox = $environment === 'sandbox';
         $GLOBALS['wpdb'] = new GivewpSettlementDb();
         self::$options = ['home' => self::SOURCE, 'paymos_givewp_schema' => '1', 'paymos_givewp_settlement_schema' => '1'];
         self::$native = self::$notes = self::$requests = [];
@@ -505,10 +584,16 @@ final class GivewpSettlementFixture
         $lock = ConnectionStore::lock(7);
         GivewpWebhook::check($lock->acquire(), 'The fixture connection mutex is unavailable.');
         try {
-            $binding = ConnectionStore::connect(7, self::SOURCE, 'sandbox', ['sandbox' => [
-                'api_key' => 'pk_test_fixture', 'api_secret' => 'sk_test_fixture', 'project_id' => 'prj_fixture',
-                'webhook_secret' => 'whsec_original',
-            ]], $lock);
+            $creds = $isSandbox
+                ? ['sandbox' => [
+                    'api_key' => 'pk_test_fixture', 'api_secret' => 'sk_test_fixture', 'project_id' => 'prj_fixture',
+                    'webhook_secret' => 'whsec_original',
+                ]]
+                : ['live' => [
+                    'api_key' => 'pk_live_fixture', 'api_secret' => 'sk_live_fixture', 'project_id' => 'prj_fixture',
+                    'webhook_secret' => 'whsec_live_original',
+                ]];
+            $binding = ConnectionStore::connect(7, self::SOURCE, $environment, $creds, $lock);
         } finally {
             $lock->release();
         }
@@ -516,12 +601,13 @@ final class GivewpSettlementFixture
         self::$native[51] = new Donation([
             'id' => 51, 'formId' => $form, 'donorId' => 77, 'purchaseKey' => 'native-purchase-51',
             'gatewayId' => 'paymos', 'status' => DonationStatus::PENDING(), 'type' => DonationType::SINGLE(),
+            'mode' => $isSandbox ? DonationMode::TEST() : DonationMode::LIVE(),
             'amount' => new Money('1268', 'USD'), 'feeAmountRecovered' => new Money('34', 'USD'),
             'firstName' => 'Native', 'email' => 'fixture@example.invalid',
         ]);
         $attempt = $binding + [
             'id' => 1, 'form_id' => $form, 'form_version' => $form === 33 ? 3 : 2, 'donation_id' => 51, 'donor_id' => 77,
-            'principal_id' => 0, 'native_mode' => 'test', 'purchase_hash' => hash_hmac('sha256', 'paymos-givewp-v1|native-receipt|native-purchase-51', wp_salt('nonce')),
+            'principal_id' => 0, 'native_mode' => $isSandbox ? 'test' : 'live', 'purchase_hash' => hash_hmac('sha256', 'paymos-givewp-v1|native-receipt|native-purchase-51', wp_salt('nonce')),
             'amount' => '12.68', 'currency' => 'USD', 'external_order_id' => 'givewp_fixture', 'invoice_id' => $ambiguous ? null : 'inv_fixture',
             'status' => $ambiguous ? 'creating' : 'open', 'remote_status' => $ambiguous ? null : 'awaiting_payment',
             'payment_url' => $ambiguous ? null : 'https://checkout.paymos.io/invoice/inv_fixture',
@@ -530,7 +616,7 @@ final class GivewpSettlementFixture
         ];
         $GLOBALS['wpdb']->attempts[1] = $attempt;
         self::$invoice = [
-            'invoice_id' => 'inv_fixture', 'project_id' => 'prj_fixture', 'is_final' => true, 'is_test' => true,
+            'invoice_id' => 'inv_fixture', 'project_id' => 'prj_fixture', 'is_final' => true, 'is_test' => $isSandbox,
             'status' => 'paid', 'payment_url' => 'https://checkout.paymos.io/invoice/inv_fixture',
             'order' => ['external_id' => 'givewp_fixture', 'amount' => '12.6800', 'currency' => 'USD'],
             'payment' => ['currency' => 'USDT', 'network' => 'SOL', 'chain_id' => -2, 'expected' => '9.00', 'paid' => '9', 'remaining' => '0.00'],
@@ -940,4 +1026,5 @@ if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
     GivewpWebhook::testRefundExternalOrderIdUtf16Boundary();
     GivewpWebhook::testSharedProjectExternalIdsAndNoExistenceOracle();
     GivewpWebhook::testDeletedV3FormSettlementAndGuards();
+    GivewpWebhook::testCrossEnvironmentAndDisconnectedWebhooksBlocked();
 }

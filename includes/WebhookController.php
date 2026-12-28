@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PaymosGivewp;
 
 use PaymosGivewpVendor\Paymos\Plugin\AmountGuard;
+use PaymosGivewpVendor\Paymos\Plugin\EnvironmentGuard;
 use PaymosGivewpVendor\Paymos\Webhook\WebhookEvent;
 use PaymosGivewpVendor\Paymos\Webhook\WebhookVerifier;
 use WP_REST_Request;
@@ -130,6 +131,15 @@ final class WebhookController
                     return self::reply(200, 'duplicate');
                 }
 
+                $active = ConnectionStore::active($blog);
+                $activeEnv = $active !== null ? ($active['environment'] ?? null) : null;
+                if (!EnvironmentGuard::isSettlementAllowed($current['environment'] ?? '', $activeEnv)) {
+                    Settlement::verifyAndApply($current, $lock, new WebhookEvent($payload));
+                    EventStore::finish($current, $key, $bodyHash, $lock);
+
+                    return self::reply(200, 'environment_mismatch');
+                }
+
                 Settlement::verifyAndApply($current, $lock, new WebhookEvent($payload));
                 EventStore::finish($current, $key, $bodyHash, $lock);
 
@@ -186,7 +196,7 @@ final class WebhookController
         return $attempt['site'] === (int) get_current_blog_id()
             && ($attempt['invoice_id'] === $data['invoice_id'] || ($attempt['invoice_id'] === null && $attempt['status'] === 'creating'))
             && $attempt['project_id'] === $data['project_id']
-            && ($attempt['environment'] === 'sandbox') === $data['is_test']
+            && EnvironmentGuard::matchesIsTest($data['is_test'] ?? null, $attempt['environment'] ?? '')
             && $attempt['external_order_id'] === $data['order']['external_id']
             && $attempt['currency'] === $data['order']['currency']
             && AmountGuard::amountsEqual($attempt['amount'], $data['order']['amount']);
