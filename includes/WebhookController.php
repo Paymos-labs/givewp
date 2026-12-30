@@ -107,9 +107,6 @@ final class WebhookController
                 // Refunds are reconciled through their own signed API reads.
                 return self::reply(200, 'ignored');
             }
-            if (!self::matches($attempt, $data)) {
-                return self::reply(409, 'binding_mismatch');
-            }
 
             $lock = AttemptStore::lock($attempt['donation_id']);
             if (!$lock->acquire()) {
@@ -117,8 +114,8 @@ final class WebhookController
             }
             try {
                 $current = AttemptStore::byId($attempt['id']);
-                if ($current === null || $current['generation'] !== $attempt['generation'] || !self::matches($current, $data)) {
-                    return self::reply(409, 'binding_mismatch');
+                if ($current === null) {
+                    return self::reply(200, 'ignored');
                 }
 
                 $key = EventStore::eventKey($current, $payload['event_id']);
@@ -129,6 +126,13 @@ final class WebhookController
                 }
                 if ($reservation === 'duplicate') {
                     return self::reply(200, 'duplicate');
+                }
+
+                if ($current['generation'] !== $attempt['generation'] || !self::matches($current, $data)) {
+                    Settlement::markManualReview($current, 'binding_mismatch', $lock);
+                    EventStore::finish($current, $key, $bodyHash, $lock);
+
+                    return self::reply(200, 'manual_review');
                 }
 
                 $active = ConnectionStore::active($blog);
@@ -158,7 +162,7 @@ final class WebhookController
         return is_array($payload)
             && self::id($payload['event_id'] ?? null, 'evt')
             && is_string($payload['event_type'] ?? null)
-            && preg_match('/\A[a-z][a-z_]{0,24}\.[a-z][a-z_]{0,32}\z/', $payload['event_type']) === 1
+            && preg_match('/\A[a-z][a-z_]{0,24}(?:\.[a-z][a-z_]{0,32}){1,3}\z/', $payload['event_type']) === 1
             && ($payload['version'] ?? null) === 1
             && is_int($payload['occurred_at'] ?? null) && $payload['occurred_at'] > 0
             && is_array($payload['data'] ?? null);

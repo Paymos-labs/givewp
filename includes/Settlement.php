@@ -12,6 +12,7 @@ use Give\Donations\ValueObjects\DonationNoteType;
 use Give\Donations\ValueObjects\DonationStatus;
 use PaymosGivewpVendor\Paymos\Client;
 use PaymosGivewpVendor\Paymos\ClientConfig;
+use PaymosGivewpVendor\Paymos\Exception\ApiException;
 use PaymosGivewpVendor\Paymos\Http\WordPressTransport;
 use PaymosGivewpVendor\Paymos\Plugin\AmountGuard;
 use PaymosGivewpVendor\Paymos\Plugin\EnvironmentGuard;
@@ -77,6 +78,12 @@ final class Settlement
         $client = new Client(new ClientConfig($keys['api_key'], $keys['api_secret'], $keys['base_url'], 5), new WordPressTransport());
         try {
             $invoice = self::readInvoice($attempt, $client, $event);
+        } catch (ApiException $error) {
+            if (self::isNonTransientClientError($error)) {
+                return self::review($attempt, 'invoice_api_error_' . $error->statusCode(), $lock, false);
+            }
+            self::review($attempt, 'invoice_snapshot_unavailable', $lock);
+            throw $error;
         } catch (\Throwable $error) {
             self::review($attempt, 'invoice_snapshot_unavailable', $lock);
             throw $error;
@@ -104,6 +111,12 @@ final class Settlement
         }
         try {
             $refundReview = self::refundReview($client, $attempt, $payment);
+        } catch (ApiException $error) {
+            if (self::isNonTransientClientError($error)) {
+                return self::review($attempt, 'refund_api_error_' . $error->statusCode(), $lock, false);
+            }
+            self::review($attempt, 'refund_snapshot_unavailable', $lock);
+            throw $error;
         } catch (\Throwable $error) {
             self::review($attempt, 'refund_snapshot_unavailable', $lock);
             throw $error;
@@ -411,6 +424,20 @@ final class Settlement
         }
 
         return $saved === AttemptStore::REVIEW_TERMINAL_FUNDED ? $saved : $reason;
+    }
+
+    public static function markManualReview(array $attempt, string $reason, WordPressOrderLock $lock): string
+    {
+        $lock->assertOwned();
+
+        return self::review($attempt, $reason, $lock, false);
+    }
+
+    private static function isNonTransientClientError(ApiException $error): bool
+    {
+        $code = $error->statusCode();
+
+        return $code >= 400 && $code < 500 && $code !== 408 && $code !== 429;
     }
 
     private static function review(array $attempt, string $reason, WordPressOrderLock $lock, bool $retry = true): string

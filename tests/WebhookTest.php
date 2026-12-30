@@ -45,7 +45,13 @@ final class GivewpWebhook
         self::check(GivewpSettlementFixture::deliver($event, 'whsec_wrong')->get_status() === 401, 'A forged HMAC was accepted.');
         self::check(GivewpSettlementFixture::deliver($event, 'whsec_original', time() - 301)->get_status() === 401, 'A stale signed delivery was accepted.');
         $event['data']['order']['amount'] = '12.34';
-        self::check(GivewpSettlementFixture::deliver($event)->get_status() === 409 && GivewpSettlementFixture::$requests === [], 'The intended amount passed the Fee Recovery binding or reached Paymos.');
+        $mismatchReply = GivewpSettlementFixture::deliver($event);
+        self::check($mismatchReply->get_status() === 200 && $mismatchReply->data['result'] === 'manual_review' && GivewpSettlementFixture::$requests === [],
+            'A permanent binding mismatch must return HTTP 200 manual_review without contacting Paymos.');
+        self::check(AttemptStore::byId(1)['review_reason'] === 'binding_mismatch' && AttemptStore::byId(1)['reconcile_after'] === null,
+            'A permanent binding mismatch must flag attempt review_reason=binding_mismatch.');
+        self::check(GivewpSettlementFixture::deliver($event)->data['result'] === 'duplicate',
+            'A permanent binding mismatch must finish event deduplication.');
         self::assertPending();
 
         foreach (['project', 'environment', 'invoice', 'native_amount', 'coverage', 'asset', 'late', 'underpaid', 'refund_active', 'refund_complete', 'refund_foreign', 'refund_partial_page', 'manual_complete'] as $scenario) {
@@ -530,6 +536,120 @@ final class GivewpWebhook
         echo "PASS cross-environment and disconnected webhooks fail closed into review(environment_mismatch)\n";
     }
 
+    public static function testMultiSegmentPaymentChannelDepositEventTypes(): void
+    {
+        GivewpSettlementFixture::reset();
+
+        // R5-A7-10: Valid 3-segment Paymos event types (payment_channel.deposit.*) MUST pass
+        // envelope validation, enforce HMAC signature verification (401 on wrong secret), and
+        // return HTTP 200 ignored when validly signed (no HTTP 400 retry storm).
+        foreach ([
+            'payment_channel.deposit.confirming',
+            'payment_channel.deposit.confirmed',
+            'payment_channel.deposit.reorged',
+        ] as $idx => $eventType) {
+            $event = [
+                'event_id' => 'evt_channel_dep_' . $idx,
+                'event_type' => $eventType,
+                'version' => 1,
+                'occurred_at' => time(),
+                'data' => [
+                    'id' => 'dep_fixture_' . $idx,
+                    'channel_id' => 'pch_fixture_1',
+                    'project_id' => 'prj_fixture',
+                    'is_test' => true,
+                ],
+            ];
+
+            $forged = GivewpSettlementFixture::deliver($event, 'whsec_wrong');
+            self::check($forged->get_status() === 401 && $forged->data['result'] === 'invalid_signature',
+                "R5-A7-10: Forged {$eventType} must fail closed with 401 invalid_signature.");
+
+            $signed = GivewpSettlementFixture::deliver($event, 'whsec_original');
+            self::check($signed->get_status() === 200 && $signed->data['result'] === 'ignored',
+                "R5-A7-10: Signed {$eventType} must return 200 ignored, got {$signed->get_status()}.");
+        }
+
+        // Invalid event_type patterns still fail closed with 400 invalid_event
+        foreach ([
+            'single_segment' => 'invoice',
+            'empty_segment' => 'payment_channel..confirmed',
+            'trailing_dot' => 'payment_channel.deposit.',
+            'five_segments' => 'a.b.c.d.e',
+            'uppercase' => 'Payment_Channel.deposit.confirmed',
+        ] as $label => $badType) {
+            $badEvent = [
+                'event_id' => 'evt_bad_type_' . $label,
+                'event_type' => $badType,
+                'version' => 1,
+                'occurred_at' => time(),
+                'data' => ['project_id' => 'prj_fixture', 'is_test' => true],
+            ];
+            $resp = GivewpSettlementFixture::deliver($badEvent, 'whsec_original');
+            self::check($resp->get_status() === 400 && $resp->data['result'] === 'invalid_event',
+                "R5-A7-10: Invalid event_type ({$label}) must still return 400 invalid_event.");
+        }
+
+        echo "PASS R5-A7-10 multi-segment payment_channel.deposit.* event_type verification and 200 ignored handling\n";
+    }
+
+    public static function testNonTransient4xxReturns200ManualReviewWhileTransientReturns503(): void
+    {
+        // 1. Non-transient 4xx ApiException on GET /v1/invoices/{id} -> HTTP 200, manual review, dedup finished.
+        foreach ([400, 401, 403, 404, 410, 422] as $code) {
+            GivewpSettlementFixture::reset();
+            GivewpSettlementFixture::$invoiceStatusCode = $code;
+            $event = GivewpSettlementFixture::event();
+            $event['event_id'] = 'evt_givewp_inv_4xx_' . $code;
+            $resp = GivewpSettlementFixture::deliver($event);
+            self::check($resp->get_status() === 200 && $resp->data['result'] === 'accepted',
+                "Non-transient invoice HTTP {$code} must return HTTP 200, got {$resp->get_status()}.");
+            $row = AttemptStore::byId(1);
+            self::check($row['review_reason'] === 'invoice_api_error_' . $code && $row['reconcile_after'] === null,
+                "Non-transient invoice HTTP {$code} must mark review_reason=invoice_api_error_{$code}.");
+            self::check(GivewpSettlementFixture::$writes === 0 && Donation::find(51)->status->isPending(),
+                "Non-transient invoice HTTP {$code} must not complete donation.");
+            $dup = GivewpSettlementFixture::deliver($event);
+            self::check($dup->get_status() === 200 && $dup->data['result'] === 'duplicate',
+                "Non-transient invoice HTTP {$code} must commit dedup.");
+        }
+
+        // 2. Non-transient 4xx ApiException on GET /v1/refunds -> HTTP 200, manual review, dedup finished.
+        GivewpSettlementFixture::reset();
+        GivewpSettlementFixture::$refundStatusCode = 403;
+        $rfEvent = GivewpSettlementFixture::event();
+        $rfEvent['event_id'] = 'evt_givewp_rf_403';
+        $rfResp = GivewpSettlementFixture::deliver($rfEvent);
+        self::check($rfResp->get_status() === 200 && AttemptStore::byId(1)['review_reason'] === 'refund_api_error_403'
+            && AttemptStore::byId(1)['reconcile_after'] === null,
+            'Non-transient refund HTTP 403 must return HTTP 200 with review_reason=refund_api_error_403.');
+        self::check(GivewpSettlementFixture::$writes === 0 && Donation::find(51)->status->isPending(),
+            'Non-transient refund HTTP 403 must not complete donation.');
+        self::check(GivewpSettlementFixture::deliver($rfEvent)->data['result'] === 'duplicate',
+            'Non-transient refund HTTP 403 must commit dedup.');
+
+        // 3. Transient 408 / 429 / 503 MUST still return HTTP 503 (retry) without finishing dedup, and retry succeeds.
+        foreach ([408, 429, 503] as $transientCode) {
+            GivewpSettlementFixture::reset();
+            GivewpSettlementFixture::$invoiceStatusCode = $transientCode;
+            $trEvent = GivewpSettlementFixture::event();
+            $trEvent['event_id'] = 'evt_givewp_transient_' . $transientCode;
+            $trResp = GivewpSettlementFixture::deliver($trEvent);
+            self::check($trResp->get_status() === 503 && $trResp->data['result'] === 'retry',
+                "Transient HTTP {$transientCode} must preserve HTTP 503 retry.");
+            self::check(Donation::find(51)->status->isPending() && GivewpSettlementFixture::$writes === 0,
+                "Transient HTTP {$transientCode} must not complete donation.");
+
+            GivewpSettlementFixture::$invoiceStatusCode = 200;
+            $okResp = GivewpSettlementFixture::deliver($trEvent);
+            self::check($okResp->get_status() === 200 && $okResp->data['result'] === 'accepted'
+                && Donation::find(51)->status->isComplete(),
+                "Retrying after transient HTTP {$transientCode} must settle cleanly.");
+        }
+
+        echo "PASS R10-A4-08 non-transient 4xx -> HTTP 200 manual review + dedup while transient 408/429/503 preserve HTTP 503\n";
+    }
+
     private static function denied(callable $operation): void
     {
         try {
@@ -567,6 +687,8 @@ final class GivewpSettlementFixture
     public static $deletedForms = [];
     public static $listItems = null;
     public static $listFail = false;
+    public static $invoiceStatusCode = 200;
+    public static $refundStatusCode = 200;
     private const SOURCE = 'https://example.invalid/shop';
 
     public static function reset(int $form = 22, bool $ambiguous = false, string $environment = 'sandbox'): array
@@ -580,6 +702,8 @@ final class GivewpSettlementFixture
         self::$deletedForms = [];
         self::$listItems = null;
         self::$listFail = false;
+        self::$invoiceStatusCode = 200;
+        self::$refundStatusCode = 200;
         self::$refundPage = ['items' => [], 'next_cursor' => null];
         $lock = ConnectionStore::lock(7);
         GivewpWebhook::check($lock->acquire(), 'The fixture connection mutex is unavailable.');
@@ -870,15 +994,41 @@ function wp_safe_remote_request(string $url, array $arguments)
         $items = GivewpSettlementFixture::$listItems ?? [['invoice_id' => 'inv_fixture']];
         $data = ['items' => $items, 'next_cursor' => null];
     } elseif ($path === '/v1/invoices/inv_fixture') {
+        if (GivewpSettlementFixture::$invoiceStatusCode !== 200) {
+            return [
+                'code' => GivewpSettlementFixture::$invoiceStatusCode,
+                'body' => json_encode([
+                    'type' => 'https://paymos.io/docs/errors/codes#api_error',
+                    'title' => 'Error',
+                    'status' => GivewpSettlementFixture::$invoiceStatusCode,
+                    'detail' => 'Fixture error',
+                    'code' => 'api_error',
+                ]),
+                'headers' => ['retry-after' => '0'],
+            ];
+        }
         $data = GivewpSettlementFixture::$invoice;
     } else {
         GivewpWebhook::check($path === '/v1/refunds', 'An unknown endpoint was queried.');
         parse_str((string) $query, $params);
         GivewpWebhook::check($params['invoice_id'] === 'inv_fixture' && $params['limit'] === '20', 'Refund visibility was not requested for the original invoice.');
+        if (GivewpSettlementFixture::$refundStatusCode !== 200) {
+            return [
+                'code' => GivewpSettlementFixture::$refundStatusCode,
+                'body' => json_encode([
+                    'type' => 'https://paymos.io/docs/errors/codes#api_error',
+                    'title' => 'Error',
+                    'status' => GivewpSettlementFixture::$refundStatusCode,
+                    'detail' => 'Fixture refund error',
+                    'code' => 'api_error',
+                ]),
+                'headers' => ['retry-after' => '0'],
+            ];
+        }
         $data = GivewpSettlementFixture::$refundPage;
     }
 
-    return ['body' => json_encode($data)];
+    return ['code' => 200, 'body' => json_encode($data), 'headers' => []];
 }
 
 function add_action(string $tag, callable $callback, int $priority = 10, int $arguments = 1): void
@@ -916,9 +1066,9 @@ function __(string $value, string $domain = ''): string { return $value; }
 function wp_salt(string $kind): string { return 'fixture-only-salt-' . $kind; }
 function wp_parse_url(string $url, int $component = -1) { return parse_url($url, $component); }
 function is_wp_error($value): bool { return $value instanceof WP_Error; }
-function wp_remote_retrieve_response_code(array $response): int { return 200; }
+function wp_remote_retrieve_response_code(array $response): int { return (int) ($response['code'] ?? 200); }
 function wp_remote_retrieve_body(array $response): string { return $response['body']; }
-function wp_remote_retrieve_headers(array $response): array { return []; }
+function wp_remote_retrieve_headers(array $response): array { return $response['headers'] ?? []; }
 
 function give(?string $class = null)
 {
@@ -1027,4 +1177,6 @@ if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
     GivewpWebhook::testSharedProjectExternalIdsAndNoExistenceOracle();
     GivewpWebhook::testDeletedV3FormSettlementAndGuards();
     GivewpWebhook::testCrossEnvironmentAndDisconnectedWebhooksBlocked();
+    GivewpWebhook::testMultiSegmentPaymentChannelDepositEventTypes();
+    GivewpWebhook::testNonTransient4xxReturns200ManualReviewWhileTransientReturns503();
 }

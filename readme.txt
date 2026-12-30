@@ -4,7 +4,7 @@ Tags: givewp, donations, stablecoins, payments, usdc
 Requires at least: 6.9
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.3.8
+Stable tag: 1.3.9
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -51,6 +51,11 @@ Contact [support@paymos.io](mailto:support@paymos.io) for help with Paymos check
 
 == Changelog ==
 
+= 1.3.9 =
+* fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
+* chore: bundle Paymos PHP SDK v1.14.2
+* chore: rebuild canonical CMS package
+
 = 1.3.8 =
 * security(plugins): enforce active-environment isolation and strict boolean is_test across 26 packages
 * chore: bundle Paymos PHP SDK v1.14.1
@@ -84,12 +89,4 @@ Contact [support@paymos.io](mailto:support@paymos.io) for help with Paymos check
 
 = 1.3.0 =
 * feat(wordpress): prepare WooCommerce, EDD, and GiveWP plugins for WordPress 7.2 and PHP 8.6
-
-= 1.2.0 =
-* fix(givewp): no refunds for tolerance-paid donations, green preflight
-* docs(plugins): add 6-language READMEs (EN/zh-CN/ru/es/de/tr) and YouTube walkthrough previews across all 25 Paymos-labs repos
-* chore: bundle Paymos PHP SDK v1.13.0
-* chore: rebuild canonical CMS package
-
-* Stopped offering and sending refunds for a donation Paymos completed inside its underpayment tolerance (for example 9.95 of 10). Paymos refuses both refund modes for such a payment, so the request ended as Failed; the plugin now keeps it waiting with `refund_amount_unavailable` without a request and hides the refund button for that mode.
 
